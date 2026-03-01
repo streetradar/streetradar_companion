@@ -3,19 +3,21 @@
 enum TargetState { none, moving, stationary, both }
 
 class RadarData {
-  // 9 gate energy values (gates 0-8, each gate = 0.75 m → max range ≈ 6.75 m)
-  final List<int> movingGates;
-  final List<int> staticGates;
+  /// Number of distance gates reported by the sensor.
+  /// LD2410C = 9,  LD2420 = 16
+  final int gateCount;
+
+  final List<int> movingGates;   // per-gate moving energy   (0-100)
+  final List<int> staticGates;   // per-gate stationary energy (0-100; zeros for LD2420)
 
   final TargetState targetState;
-  final int movingDistCm;   // distance of moving target (cm)
-  final int movingEnergy;   // overall moving energy (0-100)
-  final int staticDistCm;   // distance of stationary target (cm)
-  final int staticEnergy;   // overall stationary energy (0-100)
-
-  static const double gateWidthM = 0.75; // metres per gate
+  final int movingDistCm;
+  final int movingEnergy;
+  final int staticDistCm;
+  final int staticEnergy;
 
   const RadarData({
+    required this.gateCount,
     required this.movingGates,
     required this.staticGates,
     required this.targetState,
@@ -27,7 +29,9 @@ class RadarData {
 
   factory RadarData.fromJson(Map<String, dynamic> json) {
     final stateVal = (json['state'] as int? ?? 0).clamp(0, 3);
+    final gn = json['gn'] as int? ?? 9;
     return RadarData(
+      gateCount: gn,
       movingGates: List<int>.from(json['mg'] as List),
       staticGates: List<int>.from(json['sg'] as List),
       targetState: TargetState.values[stateVal],
@@ -38,7 +42,13 @@ class RadarData {
     );
   }
 
-  // Nearest detected distance in metres (0 = nothing detected)
+  /// Metres per gate: 0.75 m for LD2410C, 0.70 m for LD2420.
+  double get gateWidthM => gateCount == 16 ? 0.70 : 0.75;
+
+  /// Total detection range in metres.
+  double get maxRangeM => gateCount * gateWidthM;
+
+  /// Nearest detected distance in metres (0 = nothing detected).
   double get nearestDistanceM {
     if (movingDistCm > 0) return movingDistCm / 100.0;
     if (staticDistCm > 0) return staticDistCm / 100.0;

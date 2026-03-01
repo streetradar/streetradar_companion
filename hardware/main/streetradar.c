@@ -15,61 +15,151 @@
 
 static const char *TAG = "StreetRadar";
 
-// ---- Wi-Fi AP config -------------------------------------------------------
-#define AP_SSID          "StreetRadar_AP"
-#define AP_PASS          ""               // Open network
-#define AP_CHANNEL       1
-#define AP_MAX_CONN      4
-// Beacon interval in ms: longer = less radio wake-ups = less heat (default 100)
-#define AP_BEACON_MS     300
-// TX power in units of 0.25 dBm.  40 = 10 dBm (vs default ~80 = 20 dBm)
-#define WIFI_TX_POWER    40
-
-// ---- WebSocket -------------------------------------------------------------
-#define MAX_WS_CLIENTS   4
-
-// ---- LD2410 UART -----------------------------------------------------------
-#define LD2410_UART_PORT  UART_NUM_2
-#define LD2410_BAUD       256000
-#define LD2410_TXD        17
-#define LD2410_RXD        16
-#define LD2410_RX_BUF     512
-
-// Data-frame markers (output frames from the sensor)
-static const uint8_t DATA_HDR[4] = {0xF4, 0xF3, 0xF2, 0xF1};
-static const uint8_t DATA_TLR[4] = {0xF8, 0xF7, 0xF6, 0xF5};
-
-// Configuration command frames
-static const uint8_t CMD_ENTER_CONF[]  = {0xFD,0xFC,0xFB,0xFA, 0x04,0x00, 0xFF,0x00,0x01,0x00, 0x04,0x03,0x02,0x01};
-static const uint8_t CMD_ENABLE_ENG[]  = {0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0x62,0x00,            0x04,0x03,0x02,0x01};
-static const uint8_t CMD_EXIT_CONF[]   = {0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0xFE,0x00,            0x04,0x03,0x02,0x01};
-
-static httpd_handle_t server          = NULL;
-static volatile uint8_t g_sensitivity = 50;  // 0-100
+// ============================================================================
+// Sensor selection  (choose via  idf.py menuconfig → StreetRadar Configuration)
+// ============================================================================
+#if CONFIG_STREETRADAR_SENSOR_LD2410C
+  #define SENSOR_NAME         "HLK-LD2410C"
+  #define SENSOR_BAUD         256000
+  #define SENSOR_GATE_COUNT   9
+  #define SENSOR_GATE_WIDTH_M "0.75"
+#elif CONFIG_STREETRADAR_SENSOR_LD2420
+  #define SENSOR_NAME         "HLK-LD2420"
+  #define SENSOR_BAUD         115200
+  #define SENSOR_GATE_COUNT   16
+  #define SENSOR_GATE_WIDTH_M "0.70"
+#else
+  #error "No radar sensor selected. Run idf.py menuconfig → StreetRadar Configuration."
+#endif
 
 // ============================================================================
-// Power Management
+// Wi-Fi AP config
+// ============================================================================
+#define AP_SSID         "StreetRadar_AP"
+#define AP_PASS         ""
+#define AP_CHANNEL      1
+#define AP_MAX_CONN     4
+#define AP_BEACON_MS    300   // longer interval = fewer radio wake-ups
+#define WIFI_TX_POWER   40    // 0.25 dBm units → 10 dBm  (vs default ~20 dBm)
+
+// ============================================================================
+// WebSocket / HTTP server
+// ============================================================================
+#define MAX_WS_CLIENTS  4
+
+// ============================================================================
+// LD2410C / LD2420 shared UART pins
+// ============================================================================
+#define RADAR_UART_PORT  UART_NUM_2
+#define RADAR_TXD        17
+#define RADAR_RXD        16
+#define RADAR_RX_BUF     512
+
+// ============================================================================
+// LD2410C frame constants
+// ============================================================================
+#if CONFIG_STREETRADAR_SENSOR_LD2410C
+
+static const uint8_t LD2410_DATA_HDR[4] = {0xF4, 0xF3, 0xF2, 0xF1};
+static const uint8_t LD2410_DATA_TLR[4] = {0xF8, 0xF7, 0xF6, 0xF5};
+
+// Config mode open/close
+static const uint8_t LD2410_CMD_ENTER_CONF[] = {
+    0xFD,0xFC,0xFB,0xFA, 0x04,0x00, 0xFF,0x00,0x01,0x00, 0x04,0x03,0x02,0x01};
+static const uint8_t LD2410_CMD_EXIT_CONF[]  = {
+    0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0xFE,0x00,                0x04,0x03,0x02,0x01};
+// Enable engineering-mode output
+static const uint8_t LD2410_CMD_ENABLE_ENG[] = {
+    0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0x62,0x00,                0x04,0x03,0x02,0x01};
+
+// Engineering-mode output frame is 45 bytes:
+//  [0..3]  F4F3F2F1  header
+//  [4..5]  length LE
+//  [6]     0x01      data type (engineering)
+//  [7]     state     0=none 1=moving 2=static 3=both
+//  [8..9]  moving_dist cm  LE uint16
+//  [10]    moving_energy
+//  [11..12] static_dist cm LE uint16
+//  [13]    static_energy
+//  [14..15] detect_dist cm LE uint16
+//  [16]    0xAA
+//  [17]    max_moving_gate
+//  [18]    max_static_gate
+//  [19..27] moving gate energies (9 bytes)
+//  [28..36] static gate energies (9 bytes)
+//  [37]    light sensor
+//  [38]    out pin
+//  [39..40] reserved
+//  [41..44] F8F7F6F5  tail
+#define LD2410_FRAME_LEN  45
+#define LD2410_TAIL_OFF   41
+
+#endif // LD2410C
+
+// ============================================================================
+// LD2420 frame constants
+// ============================================================================
+#if CONFIG_STREETRADAR_SENSOR_LD2420
+
+static const uint8_t LD2420_DATA_HDR[4] = {0xF4, 0xF3, 0xF2, 0xF1};
+static const uint8_t LD2420_DATA_TLR[4] = {0xF8, 0xF7, 0xF6, 0xF5};
+
+// Config mode open/close  (same header/tail as LD2410 config frames)
+static const uint8_t LD2420_CMD_ENTER_CONF[] = {
+    0xFD,0xFC,0xFB,0xFA, 0x04,0x00, 0xFF,0x00,0x01,0x00, 0x04,0x03,0x02,0x01};
+static const uint8_t LD2420_CMD_EXIT_CONF[]  = {
+    0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0xFE,0x00,                0x04,0x03,0x02,0x01};
+// Set work mode to engineering (register 0x0000, value 0x0000 = engineering)
+// Command 0x0012: write system mode register
+static const uint8_t LD2420_CMD_ENG_MODE[]   = {
+    0xFD,0xFC,0xFB,0xFA,
+    0x08,0x00,          // data length = 8
+    0x12,0x00,          // command 0x0012: set work mode
+    0x00,0x00,          // param: work mode register index
+    0x04,0x00,0x00,0x00,// param: value 4 = engineering output
+    0x04,0x03,0x02,0x01};
+
+// LD2420 engineering output frame:
+//  [0..3]  F4F3F2F1   header
+//  [4..5]  length LE  (= 37)
+//  [6]     0xAA       head marker
+//  [7]     state      0=no presence, 1=presence detected
+//  [8..9]  dist cm    LE uint16
+//  [10..41] energies  16 gates × 2 bytes LE uint16
+//  [42]    0x55       tail marker
+//  [43..46] F8F7F6F5  frame tail
+#define LD2420_FRAME_LEN  47
+#define LD2420_TAIL_OFF   43
+
+// Register addresses for per-gate sensitivity thresholds
+// move thresholds: 0x0020 + gate  (gates 0-15)
+// still thresholds: 0x0030 + gate
+#define LD2420_REG_MOVE_BASE  0x0020
+#define LD2420_REG_STILL_BASE 0x0030
+
+#endif // LD2420
+
+// ============================================================================
+// Runtime state
+// ============================================================================
+static httpd_handle_t server          = NULL;
+static volatile uint8_t g_sensitivity = 50;
+
+// ============================================================================
+// Power management
 // ============================================================================
 static void pm_init(void)
 {
-    // Allow the CPU to scale between 80 and 160 MHz based on load.
-    // Light sleep is disabled because it is incompatible with Wi-Fi AP mode.
     esp_pm_config_t pm = {
-        .max_freq_mhz      = 160,
-        .min_freq_mhz      = 80,
-        .light_sleep_enable = false,
+        .max_freq_mhz       = 160,
+        .min_freq_mhz       = 80,
+        .light_sleep_enable = false,  // incompatible with Wi-Fi AP mode
     };
     esp_err_t err = esp_pm_configure(&pm);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "CPU freq scaling: 80-160 MHz");
+        ESP_LOGI(TAG, "CPU freq scaling enabled: 80-160 MHz");
     } else {
-        // esp_pm_configure returns ESP_ERR_NOT_SUPPORTED when CONFIG_PM_ENABLE
-        // is not set in sdkconfig.  Enable it via idf.py menuconfig →
-        // Component config → Power Management → Support for power management
-        // (CONFIG_PM_ENABLE) or add CONFIG_PM_ENABLE=y to sdkconfig.defaults
-        // and run idf.py reconfigure.
-        ESP_LOGW(TAG, "Power management not compiled in (CONFIG_PM_ENABLE). "
-                      "Add CONFIG_PM_ENABLE=y to sdkconfig.defaults and rebuild.");
+        ESP_LOGW(TAG, "CONFIG_PM_ENABLE not set – add to sdkconfig.defaults and rebuild.");
     }
 }
 
@@ -114,68 +204,69 @@ static void wifi_init_softap(void)
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wcfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
 
-    // Lower TX power to reduce heat: 10 dBm is plenty for a 10 m range.
+    // Must be called AFTER esp_wifi_start().
     ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(WIFI_TX_POWER));
 
-    ESP_ERROR_CHECK(esp_wifi_start());
     ESP_LOGI(TAG, "AP started  SSID=%s  IP=192.168.4.1", AP_SSID);
 }
 
 // ============================================================================
-// WebSocket server
+// WebSocket broadcast (queued into httpd task for thread safety)
 // ============================================================================
-
-// broadcast_work runs inside the httpd task so httpd_get_client_list is safe.
-typedef struct { char buf[256]; size_t len; } bcast_t;
+typedef struct { char buf[320]; size_t len; } bcast_t;
 
 static void broadcast_work(void *arg)
 {
     bcast_t *ctx = arg;
-
     size_t n = MAX_WS_CLIENTS;
     int fds[MAX_WS_CLIENTS];
-    if (httpd_get_client_list(server, &n, fds) != ESP_OK) {
-        free(ctx);
-        return;
-    }
-    for (size_t i = 0; i < n; i++) {
-        if (httpd_ws_get_fd_info(server, fds[i]) != HTTPD_WS_CLIENT_WEBSOCKET)
-            continue;
-        httpd_ws_frame_t fr = {
-            .type    = HTTPD_WS_TYPE_TEXT,
-            .payload = (uint8_t *)ctx->buf,
-            .len     = ctx->len,
-            .final   = true,
-        };
-        esp_err_t err = httpd_ws_send_frame_async(server, fds[i], &fr);
-        if (err != ESP_OK)
-            ESP_LOGD(TAG, "ws send fd=%d err=%s", fds[i], esp_err_to_name(err));
+    if (httpd_get_client_list(server, &n, fds) == ESP_OK) {
+        for (size_t i = 0; i < n; i++) {
+            if (httpd_ws_get_fd_info(server, fds[i]) != HTTPD_WS_CLIENT_WEBSOCKET)
+                continue;
+            httpd_ws_frame_t fr = {
+                .type    = HTTPD_WS_TYPE_TEXT,
+                .payload = (uint8_t *)ctx->buf,
+                .len     = ctx->len,
+                .final   = true,
+            };
+            httpd_ws_send_frame_async(server, fds[i], &fr);
+        }
     }
     free(ctx);
 }
 
-// Called from the radar task – queues work into the httpd task.
 static void ws_broadcast(const char *data, size_t len)
 {
     if (!server || len == 0) return;
     bcast_t *ctx = malloc(sizeof(bcast_t));
     if (!ctx) return;
-    size_t copy = len < sizeof(ctx->buf) - 1 ? len : sizeof(ctx->buf) - 1;
-    memcpy(ctx->buf, data, copy);
-    ctx->buf[copy] = '\0';
-    ctx->len = copy;
-    esp_err_t err = httpd_queue_work(server, broadcast_work, ctx);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "httpd_queue_work: %s", esp_err_to_name(err));
-        free(ctx);
-    }
+    size_t n = len < sizeof(ctx->buf) - 1 ? len : sizeof(ctx->buf) - 1;
+    memcpy(ctx->buf, data, n);
+    ctx->buf[n] = '\0';
+    ctx->len = n;
+    if (httpd_queue_work(server, broadcast_work, ctx) != ESP_OK) free(ctx);
 }
 
-// Forward-declare so ws_handler can call it.
-static void ld2410_set_sensitivity(uint8_t level);
+// ============================================================================
+// Sensor helper: send a UART command with inter-command delay
+// ============================================================================
+static void send_cmd(const uint8_t *cmd, size_t len)
+{
+    uart_write_bytes(RADAR_UART_PORT, cmd, len);
+    vTaskDelay(pdMS_TO_TICKS(100));
+}
 
-// Handle incoming WebSocket frames from Flutter.
+// ============================================================================
+// Forward declaration so ws_handler can call it
+// ============================================================================
+static void sensor_set_sensitivity(uint8_t level);
+
+// ============================================================================
+// WebSocket handler – receives commands from the Flutter app
+// ============================================================================
 static esp_err_t ws_handler(httpd_req_t *req)
 {
     if (req->method == HTTP_GET) {
@@ -185,7 +276,6 @@ static esp_err_t ws_handler(httpd_req_t *req)
 
     httpd_ws_frame_t fr = { .type = HTTPD_WS_TYPE_TEXT };
 
-    // Two-pass read: first get length, then read payload.
     esp_err_t err = httpd_ws_recv_frame(req, &fr, 0);
     if (err != ESP_OK || fr.len == 0) return err;
 
@@ -197,17 +287,16 @@ static esp_err_t ws_handler(httpd_req_t *req)
     if (err != ESP_OK) return err;
 
     buf[fr.len] = '\0';
-    ESP_LOGI(TAG, "WS rx: %s", buf);
+    ESP_LOGI(TAG, "WS rx: %s", (char *)buf);
 
-    // Parse {"t":"s","v":<0-100>}
+    // {"t":"s","v":<0-100>}  – sensitivity command
     if (strstr((char *)buf, "\"t\":\"s\"")) {
         char *vp = strstr((char *)buf, "\"v\":");
         if (vp) {
             int val = 0;
             if (sscanf(vp + 4, "%d", &val) == 1 && val >= 0 && val <= 100) {
                 g_sensitivity = (uint8_t)val;
-                ESP_LOGI(TAG, "Sensitivity → %d", val);
-                ld2410_set_sensitivity((uint8_t)val);
+                sensor_set_sensitivity((uint8_t)val);
             }
         }
     }
@@ -234,108 +323,81 @@ static void start_webserver(void)
 }
 
 // ============================================================================
-// LD2410 sensor
+// UART init (shared – only baud rate differs)
 // ============================================================================
-static void ld2410_uart_init(void)
+static void radar_uart_init(void)
 {
     uart_config_t cfg = {
-        .baud_rate  = LD2410_BAUD,
+        .baud_rate  = SENSOR_BAUD,
         .data_bits  = UART_DATA_8_BITS,
         .parity     = UART_PARITY_DISABLE,
         .stop_bits  = UART_STOP_BITS_1,
         .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(LD2410_UART_PORT,
-                                        LD2410_RX_BUF * 2, 0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(LD2410_UART_PORT, &cfg));
-    ESP_ERROR_CHECK(uart_set_pin(LD2410_UART_PORT,
-                                  LD2410_TXD, LD2410_RXD,
+    ESP_ERROR_CHECK(uart_driver_install(RADAR_UART_PORT,
+                                        RADAR_RX_BUF * 2, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(RADAR_UART_PORT, &cfg));
+    ESP_ERROR_CHECK(uart_set_pin(RADAR_UART_PORT,
+                                  RADAR_TXD, RADAR_RXD,
                                   UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_LOGI(TAG, "UART2 ready  baud=%d  sensor=%s", SENSOR_BAUD, SENSOR_NAME);
 }
 
-static void send_cmd(const uint8_t *cmd, size_t len)
+// ============================================================================
+// LD2410C – sensor init and sensitivity
+// ============================================================================
+#if CONFIG_STREETRADAR_SENSOR_LD2410C
+
+static void sensor_init(void)
 {
-    uart_write_bytes(LD2410_UART_PORT, cmd, len);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    ESP_LOGI(TAG, "Enabling LD2410C engineering mode…");
+    send_cmd(LD2410_CMD_ENTER_CONF, sizeof(LD2410_CMD_ENTER_CONF));
+    send_cmd(LD2410_CMD_ENABLE_ENG, sizeof(LD2410_CMD_ENABLE_ENG));
+    send_cmd(LD2410_CMD_EXIT_CONF,  sizeof(LD2410_CMD_EXIT_CONF));
+    ESP_LOGI(TAG, "LD2410C engineering mode enabled");
 }
 
-static void ld2410_enable_engineering_mode(void)
+// level 0-100: 100% → threshold 5 (high sensitivity), 0% → threshold 95 (low).
+static void sensor_set_sensitivity(uint8_t level)
 {
-    ESP_LOGI(TAG, "Enabling LD2410 engineering mode…");
-    send_cmd(CMD_ENTER_CONF, sizeof(CMD_ENTER_CONF));
-    send_cmd(CMD_ENABLE_ENG, sizeof(CMD_ENABLE_ENG));
-    send_cmd(CMD_EXIT_CONF,  sizeof(CMD_EXIT_CONF));
-    ESP_LOGI(TAG, "Engineering mode enabled");
-}
-
-// Set all gate sensitivity thresholds.
-// level 0-100: higher = more sensitive (lower energy threshold).
-// LD2410 threshold range 0-100; default per-gate moving threshold ≈ 40.
-static void ld2410_set_sensitivity(uint8_t level)
-{
-    // Map: 100% → threshold 5 (very sensitive), 0% → threshold 95 (least sensitive).
     uint8_t thr = (uint8_t)(95u - (level * 90u / 100u));
-
     uint8_t cmd[] = {
-        0xFD, 0xFC, 0xFB, 0xFA,       // header
-        0x14, 0x00,                    // data length = 20
-        0x64, 0x00,                    // command 0x0064
-        0xFF, 0xFF, 0x00, 0x00,        // gate = 0xFFFF (all gates)
-        thr,  0x00, 0x00, 0x00,        // moving sensitivity threshold
-        thr,  0x00, 0x00, 0x00,        // static sensitivity threshold
-        0x04, 0x03, 0x02, 0x01,        // tail
+        0xFD,0xFC,0xFB,0xFA,
+        0x14,0x00,              // data length = 20
+        0x64,0x00,              // command 0x0064: set gate sensitivity
+        0xFF,0xFF,0x00,0x00,    // gate 0xFFFF = all gates
+        thr, 0x00,0x00,0x00,    // moving threshold
+        thr, 0x00,0x00,0x00,    // static threshold
+        0x04,0x03,0x02,0x01,
     };
-
-    send_cmd(CMD_ENTER_CONF, sizeof(CMD_ENTER_CONF));
+    send_cmd(LD2410_CMD_ENTER_CONF, sizeof(LD2410_CMD_ENTER_CONF));
     send_cmd(cmd, sizeof(cmd));
-    send_cmd(CMD_EXIT_CONF,  sizeof(CMD_EXIT_CONF));
-    ESP_LOGI(TAG, "Sensitivity %d → threshold %d", level, thr);
+    send_cmd(LD2410_CMD_EXIT_CONF,  sizeof(LD2410_CMD_EXIT_CONF));
+    ESP_LOGI(TAG, "LD2410C sensitivity %d → threshold %d", level, thr);
 }
 
-// ---- Engineering-mode frame layout (45 bytes total) -----------------------
-// [0..3]   F4 F3 F2 F1  data frame header
-// [4..5]   data length (LE)
-// [6]      data type: 0x01 = engineering mode
-// [7]      target state: 0=none 1=moving 2=static 3=both
-// [8..9]   moving target distance cm (LE uint16)
-// [10]     moving target energy
-// [11..12] static target distance cm (LE uint16)
-// [13]     static target energy
-// [14..15] detection distance cm (LE uint16)
-// [16]     0xAA head byte
-// [17]     max moving gate (0-8)
-// [18]     max static gate
-// [19..27] moving gate energies (9 bytes, gates 0-8)
-// [28..36] static gate energies (9 bytes, gates 0-8)
-// [37]     light sensor output
-// [38]     output pin state
-// [39..40] reserved / padding
-// [41..44] F8 F7 F6 F5  data frame tail
-// ---------------------------------------------------------------------------
-#define FRAME_LEN 45
-#define TAIL_OFF  41
-
-static void ld2410_read_task(void *arg)
+// LD2410C JSON format (gn=9, separate moving and static gates):
+// {"t":"r","gn":9,"mg":[...],"sg":[...],"state":N,"md":cm,"me":e,"sd":cm,"se":e}
+static void radar_read_task(void *arg)
 {
-    uint8_t rx[LD2410_RX_BUF];
-    char    json[300];
+    uint8_t rx[RADAR_RX_BUF];
+    char    json[320];
 
     while (1) {
-        int len = uart_read_bytes(LD2410_UART_PORT, rx, sizeof(rx) - 1,
+        int len = uart_read_bytes(RADAR_UART_PORT, rx, sizeof(rx) - 1,
                                   pdMS_TO_TICKS(50));
         if (len > 0) {
-            for (int i = 0; i <= len - FRAME_LEN; i++) {
-                // Validate header and tail
-                if (memcmp(&rx[i], DATA_HDR, 4) != 0) continue;
-                if (memcmp(&rx[i + TAIL_OFF], DATA_TLR, 4) != 0) continue;
-                if (rx[i + 6] != 0x01) continue;  // Must be engineering mode
+            for (int i = 0; i <= len - LD2410_FRAME_LEN; i++) {
+                if (memcmp(&rx[i], LD2410_DATA_HDR, 4) != 0) continue;
+                if (memcmp(&rx[i + LD2410_TAIL_OFF], LD2410_DATA_TLR, 4) != 0) continue;
+                if (rx[i + 6] != 0x01) continue;  // engineering mode only
 
-                uint8_t  state   = rx[i + 7];
-                uint16_t m_dist  = (uint16_t)(rx[i + 8]  | (rx[i + 9]  << 8));
-                uint8_t  m_eng   = rx[i + 10];
-                uint16_t s_dist  = (uint16_t)(rx[i + 11] | (rx[i + 12] << 8));
-                uint8_t  s_eng   = rx[i + 13];
+                uint8_t  state  = rx[i + 7];
+                uint16_t m_dist = (uint16_t)(rx[i+8]  | (rx[i+9]  << 8));
+                uint8_t  m_eng  = rx[i + 10];
+                uint16_t s_dist = (uint16_t)(rx[i+11] | (rx[i+12] << 8));
+                uint8_t  s_eng  = rx[i + 13];
 
                 uint8_t mg[9], sg[9];
                 for (int g = 0; g < 9; g++) {
@@ -344,7 +406,7 @@ static void ld2410_read_task(void *arg)
                 }
 
                 int n = snprintf(json, sizeof(json),
-                    "{\"t\":\"r\","
+                    "{\"t\":\"r\",\"gn\":9,"
                     "\"mg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
                     "\"sg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
                     "\"state\":%d,\"md\":%d,\"me\":%d,\"sd\":%d,\"se\":%d}",
@@ -353,19 +415,112 @@ static void ld2410_read_task(void *arg)
                     state, m_dist, m_eng, s_dist, s_eng);
 
                 ws_broadcast(json, n);
-                i += FRAME_LEN - 1;  // -1 because loop increments i
+                i += LD2410_FRAME_LEN - 1;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
+#endif // LD2410C
+
+// ============================================================================
+// LD2420 – sensor init and sensitivity
+// ============================================================================
+#if CONFIG_STREETRADAR_SENSOR_LD2420
+
+static void sensor_init(void)
+{
+    ESP_LOGI(TAG, "Configuring LD2420 engineering mode…");
+    send_cmd(LD2420_CMD_ENTER_CONF, sizeof(LD2420_CMD_ENTER_CONF));
+    send_cmd(LD2420_CMD_ENG_MODE,   sizeof(LD2420_CMD_ENG_MODE));
+    send_cmd(LD2420_CMD_EXIT_CONF,  sizeof(LD2420_CMD_EXIT_CONF));
+    ESP_LOGI(TAG, "LD2420 engineering mode enabled");
+}
+
+// Write a single LD2420 register (16-bit address, 16-bit value in 4-byte field).
+static void ld2420_write_reg(uint16_t reg, uint16_t value)
+{
+    uint8_t cmd[] = {
+        0xFD,0xFC,0xFB,0xFA,
+        0x0A,0x00,                              // data length = 10
+        0x07,0x00,                              // command 0x0007: write register
+        (uint8_t)(reg & 0xFF),
+        (uint8_t)((reg >> 8) & 0xFF),
+        0x00,0x00,                              // address is 4 bytes total
+        (uint8_t)(value & 0xFF),
+        (uint8_t)((value >> 8) & 0xFF),
+        0x00,0x00,                              // value is 4 bytes total
+        0x04,0x03,0x02,0x01,
+    };
+    send_cmd(cmd, sizeof(cmd));
+}
+
+// level 0-100: maps to gate thresholds.
+// LD2420 thresholds are uint16 (0-65535); higher = less sensitive.
+// 100% → 10000,  0% → 60000.
+static void sensor_set_sensitivity(uint8_t level)
+{
+    uint16_t thr = (uint16_t)(60000u - (level * 50000u / 100u));
+    send_cmd(LD2420_CMD_ENTER_CONF, sizeof(LD2420_CMD_ENTER_CONF));
+    for (int g = 0; g < 16; g++) {
+        ld2420_write_reg(LD2420_REG_MOVE_BASE  + g, thr);
+        ld2420_write_reg(LD2420_REG_STILL_BASE + g, thr);
+    }
+    send_cmd(LD2420_CMD_EXIT_CONF, sizeof(LD2420_CMD_EXIT_CONF));
+    ESP_LOGI(TAG, "LD2420 sensitivity %d → threshold %d", level, thr);
+}
+
+// LD2420 JSON format (gn=16, single gate array, no separate static):
+// {"t":"r","gn":16,"mg":[e0..e15],"sg":[0..0],"state":N,"md":cm,"me":0,"sd":0,"se":0}
+static void radar_read_task(void *arg)
+{
+    uint8_t rx[RADAR_RX_BUF];
+    char    json[400];
+
+    while (1) {
+        int len = uart_read_bytes(RADAR_UART_PORT, rx, sizeof(rx) - 1,
+                                  pdMS_TO_TICKS(50));
+        if (len > 0) {
+            for (int i = 0; i <= len - LD2420_FRAME_LEN; i++) {
+                if (memcmp(&rx[i], LD2420_DATA_HDR, 4) != 0) continue;
+                if (memcmp(&rx[i + LD2420_TAIL_OFF], LD2420_DATA_TLR, 4) != 0) continue;
+                if (rx[i + 6] != 0xAA) continue;  // head marker
+
+                uint8_t  state  = rx[i + 7];   // 0=none, 1=presence
+                uint16_t dist   = (uint16_t)(rx[i+8] | (rx[i+9] << 8));
+
+                // 16 gate energies, 2 bytes each (LE uint16), clamped to 0-100
+                uint8_t g[16];
+                for (int k = 0; k < 16; k++) {
+                    uint16_t raw = (uint16_t)(rx[i+10+k*2] | (rx[i+11+k*2] << 8));
+                    g[k] = (uint8_t)(raw > 100 ? 100 : raw);
+                }
+
+                int n = snprintf(json, sizeof(json),
+                    "{\"t\":\"r\",\"gn\":16,"
+                    "\"mg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d],"
+                    "\"sg\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+                    "\"state\":%d,\"md\":%d,\"me\":0,\"sd\":0,\"se\":0}",
+                    g[0],g[1],g[2],g[3],g[4],g[5],g[6],g[7],
+                    g[8],g[9],g[10],g[11],g[12],g[13],g[14],g[15],
+                    state, dist);
+
+                ws_broadcast(json, n);
+                i += LD2420_FRAME_LEN - 1;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+#endif // LD2420
+
 // ============================================================================
 // app_main
 // ============================================================================
 void app_main(void)
 {
-    // NVS is required by the Wi-Fi driver.
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -375,16 +530,16 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    pm_init();          // CPU freq scaling (requires CONFIG_PM_ENABLE)
-    wifi_init_softap(); // Create AP "StreetRadar_AP" with reduced TX power
-    start_webserver();  // WebSocket at ws://192.168.4.1/ws
+    pm_init();
+    wifi_init_softap();
+    start_webserver();
 
-    ld2410_uart_init();
-    ld2410_enable_engineering_mode();
-    ld2410_set_sensitivity(g_sensitivity);
+    radar_uart_init();
+    sensor_init();
+    sensor_set_sensitivity(g_sensitivity);
 
-    xTaskCreate(ld2410_read_task, "radar", 4096, NULL, 5, NULL);
+    xTaskCreate(radar_read_task, "radar", 4096, NULL, 5, NULL);
 
-    ESP_LOGI(TAG, "Ready – connect phone to \"%s\" then open ws://192.168.4.1/ws",
-             AP_SSID);
+    ESP_LOGI(TAG, "Ready  sensor=%s  AP=%s  ws://192.168.4.1/ws",
+             SENSOR_NAME, AP_SSID);
 }

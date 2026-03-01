@@ -5287,6 +5287,44 @@
                 "children": [
                     {
                         "children": [],
+                        "depends_on": "<choice STREETRADAR_SENSOR>",
+                        "help": "Standard engineering-mode sensor. Outputs separate\nmoving and stationary gate energies.",
+                        "id": "STREETRADAR_SENSOR_LD2410C",
+                        "name": "STREETRADAR_SENSOR_LD2410C",
+                        "range": null,
+                        "title": "HLK-LD2410C (9 gates \u00d7 0.75 m, 256000 baud)",
+                        "type": "bool"
+                    },
+                    {
+                        "children": [],
+                        "depends_on": "<choice STREETRADAR_SENSOR>",
+                        "help": "Newer sensor with longer range. Outputs a single set\nof gate energies and a combined presence state.",
+                        "id": "STREETRADAR_SENSOR_LD2420",
+                        "name": "STREETRADAR_SENSOR_LD2420",
+                        "range": null,
+                        "title": "HLK-LD2420 (16 gates \u00d7 0.7 m, 115200 baud)",
+                        "type": "bool"
+                    }
+                ],
+                "depends_on": null,
+                "help": "Select the HLK radar module connected to UART2.",
+                "id": "streetradar-configuration-radar-sensor-model",
+                "name": "STREETRADAR_SENSOR",
+                "title": "Radar sensor model",
+                "type": "choice"
+            }
+        ],
+        "depends_on": null,
+        "id": "streetradar-configuration",
+        "title": "StreetRadar Configuration",
+        "type": "menu"
+    },
+    {
+        "children": [
+            {
+                "children": [
+                    {
+                        "children": [],
                         "depends_on": "<choice COMPILER_OPTIMIZATION>",
                         "help": null,
                         "id": "COMPILER_OPTIMIZATION_DEBUG",

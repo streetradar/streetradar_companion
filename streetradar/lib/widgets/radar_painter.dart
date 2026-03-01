@@ -20,14 +20,13 @@ class RadarPainter extends CustomPainter {
 
   const RadarPainter({this.data, this.sensitivityThreshold = 15});
 
-  static const int _gates = 9;
-
   @override
   void paint(Canvas canvas, Size size) {
     final cx = size.width / 2;
     final cy = size.height / 2;
     final maxR = math.min(cx, cy) * 0.92;
-    final gateR = maxR / _gates; // pixels per gate
+    final gates = data?.gateCount ?? 9;
+    final gateR = maxR / gates; // pixels per gate
 
     // Background
     canvas.drawCircle(
@@ -37,7 +36,7 @@ class RadarPainter extends CustomPainter {
     );
 
     // ---- Gate rings --------------------------------------------------------
-    for (int g = _gates; g >= 1; g--) {
+    for (int g = gates; g >= 1; g--) {
       final r = gateR * g;
 
       // Base grid ring
@@ -83,13 +82,14 @@ class RadarPainter extends CustomPainter {
     }
 
     // ---- Distance labels ---------------------------------------------------
+    final gateWidthM = data?.gateWidthM ?? 0.75;
     final labelStyle = TextStyle(
       color: Colors.blueGrey.shade400,
       fontSize: 9,
     );
-    for (int g = 2; g <= _gates; g += 2) {
+    for (int g = 2; g <= gates; g += 2) {
       final r     = gateR * g;
-      final label = '${(g * RadarData.gateWidthM).toStringAsFixed(1)} m';
+      final label = '${(g * gateWidthM).toStringAsFixed(1)} m';
       final tp    = TextPainter(
         text: TextSpan(text: label, style: labelStyle),
         textDirection: TextDirection.ltr,
@@ -99,8 +99,8 @@ class RadarPainter extends CustomPainter {
 
     // ---- Nearest object dot ------------------------------------------------
     if (data != null && data!.nearestDistanceM > 0) {
-      final distM = data!.nearestDistanceM.clamp(0.0, _gates * RadarData.gateWidthM);
-      final dotR  = (distM / (_gates * RadarData.gateWidthM)) * maxR;
+      final distM = data!.nearestDistanceM.clamp(0.0, data!.maxRangeM);
+      final dotR  = (distM / data!.maxRangeM) * maxR;
       // Place dot directly "behind" the cyclist (bottom of canvas = rear)
       final dotY = cy + dotR;
 

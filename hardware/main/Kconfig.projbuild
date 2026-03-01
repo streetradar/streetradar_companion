@@ -1,0 +1,23 @@
+menu "StreetRadar Configuration"
+
+    choice STREETRADAR_SENSOR
+        prompt "Radar sensor model"
+        default STREETRADAR_SENSOR_LD2410C
+        help
+            Select the HLK radar module connected to UART2.
+
+        config STREETRADAR_SENSOR_LD2410C
+            bool "HLK-LD2410C (9 gates × 0.75 m, 256000 baud)"
+            help
+                Standard engineering-mode sensor. Outputs separate
+                moving and stationary gate energies.
+
+        config STREETRADAR_SENSOR_LD2420
+            bool "HLK-LD2420 (16 gates × 0.7 m, 115200 baud)"
+            help
+                Newer sensor with longer range. Outputs a single set
+                of gate energies and a combined presence state.
+
+    endchoice
+
+endmenu
