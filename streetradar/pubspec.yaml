@@ -1,0 +1,28 @@
+name: streetradar
+description: "Cyclist safety radar companion app."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.11.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  # Wi-Fi management – connect the phone to StreetRadar_AP
+  wifi_iot: ^0.3.19+1
+  # WebSocket pipe to the ESP32
+  web_socket_channel: ^3.0.1
+  # Simple state management
+  provider: ^6.1.2
+  # Runtime permission requests (location required for Wi-Fi scanning on Android)
+  permission_handler: ^11.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
