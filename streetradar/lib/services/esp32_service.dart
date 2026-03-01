@@ -24,6 +24,9 @@ class Esp32Service extends ChangeNotifier {
 
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _sub;
+  Timer?  _reconnectTimer;
+  int     _reconnectAttempts = 0;
+  static const _maxReconnectAttempts = 5;
 
   // ---- Getters -------------------------------------------------------
   DeviceConnectionState get connState   => _connState;
@@ -38,11 +41,20 @@ class Esp32Service extends ChangeNotifier {
   Future<void> connect() async {
     if (_connState != DeviceConnectionState.disconnected) return;
 
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempts = 0;
     _setError(null);
     _setState(DeviceConnectionState.connectingWifi);
 
+    // Release any leftover Wi-Fi binding from a previous session so Android
+    // doesn't treat the network as "already connected" and refuse to rejoin.
+    try { await WiFiForIoTPlugin.forceWifiUsage(false); } catch (_) {}
+    try { await WiFiForIoTPlugin.disconnect(); } catch (_) {}
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+
     // Connect the phone's Wi-Fi to the ESP32 access point.
-    // withInternet: false prevents Android from routing traffic elsewhere
+    // withInternet: false prevents Android from switching back to cellular
     // just because the hotspot has no internet.
     bool ok = false;
     try {
@@ -62,8 +74,15 @@ class Esp32Service extends ChangeNotifier {
       return;
     }
 
-    // Give the DHCP client a moment to obtain 192.168.4.x
-    await Future<void>.delayed(const Duration(seconds: 2));
+    // Force ALL socket traffic (including Dart's dart:io sockets) through the
+    // ESP32 Wi-Fi network. On Android 10+, bindProcessToNetwork is required
+    // or the OS routes WebSocket traffic through the default network (cellular).
+    try {
+      await WiFiForIoTPlugin.forceWifiUsage(true);
+    } catch (_) {}
+
+    // Give the DHCP client time to obtain 192.168.4.x (ESP32 DHCP can be slow).
+    await Future<void>.delayed(const Duration(seconds: 3));
 
     _setState(DeviceConnectionState.connectingWs);
 
@@ -89,8 +108,14 @@ class Esp32Service extends ChangeNotifier {
 
   // ---- Disconnect ----------------------------------------------------
   Future<void> disconnect() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempts = 0;
     _cleanupWs();
     _setState(DeviceConnectionState.disconnected);
+    try {
+      await WiFiForIoTPlugin.forceWifiUsage(false); // restore default routing
+    } catch (_) {}
     try {
       await WiFiForIoTPlugin.disconnect();
     } catch (_) {}
@@ -152,8 +177,51 @@ class Esp32Service extends ChangeNotifier {
 
   void _handleWsClose() {
     _cleanupWs();
-    _setState(DeviceConnectionState.disconnected);
-    _setError('Connection lost. Tap Connect to retry.');
+
+    if (_reconnectAttempts < _maxReconnectAttempts) {
+      // Keep the Wi-Fi association; just reconnect the WebSocket after a short
+      // pause. This recovers from ECONNRESET (Android Doze / battery opt.)
+      // without the full 3-second DHCP wait.
+      _reconnectAttempts++;
+      _setState(DeviceConnectionState.connectingWs);
+      _setError('Connection lost. Reconnecting… ($_reconnectAttempts/$_maxReconnectAttempts)');
+      _reconnectTimer = Timer(const Duration(seconds: 2), _reconnectWsOnly);
+    } else {
+      // Gave up after _maxReconnectAttempts – let the user decide.
+      _reconnectAttempts = 0;
+      _setState(DeviceConnectionState.disconnected);
+      _setError('Connection lost after $_maxReconnectAttempts attempts. Tap Connect to retry.');
+      // Release the process-level Wi-Fi binding now that we're fully giving up.
+      WiFiForIoTPlugin.forceWifiUsage(false).catchError((_) {});
+    }
+  }
+
+  Future<void> _reconnectWsOnly() async {
+    _reconnectTimer = null;
+    // Guard: user may have called disconnect() while timer was pending.
+    if (_connState == DeviceConnectionState.disconnected) return;
+
+    // Re-apply network binding in case Android dropped it during the reset.
+    try { await WiFiForIoTPlugin.forceWifiUsage(true); } catch (_) {}
+
+    try {
+      _channel = WebSocketChannel.connect(Uri.parse(_wsUrl));
+      await _channel!.ready;
+    } catch (_) {
+      _handleWsClose(); // increments counter and schedules next retry
+      return;
+    }
+
+    _sub = _channel!.stream.listen(
+      _onMessage,
+      onError: (_) => _handleWsClose(),
+      onDone:  _handleWsClose,
+    );
+
+    _reconnectAttempts = 0;
+    _setError(null);
+    _setState(DeviceConnectionState.connected);
+    _sendSensitivity(_sensitivity);
   }
 
   void _cleanupWs() {
@@ -175,6 +243,7 @@ class Esp32Service extends ChangeNotifier {
 
   @override
   void dispose() {
+    _reconnectTimer?.cancel();
     _cleanupWs();
     super.dispose();
   }
