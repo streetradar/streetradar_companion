@@ -72,17 +72,20 @@ static const uint8_t LD2410_CMD_EXIT_CONF[]  = {
 static const uint8_t LD2410_CMD_ENABLE_ENG[] = {
     0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0x62,0x00,                0x04,0x03,0x02,0x01};
 
+// Both frame types share this layout for bytes [6..16]:
+//  [6]     data type  0x01=engineering  0x02=basic
+//  [7]     0xAA       status-block marker (present in both types)
+//  [8]     state      0=none 1=moving 2=static 3=both
+//  [9..10] moving_dist cm  LE uint16
+//  [11]    moving_energy
+//  [12..13] static_dist cm LE uint16
+//  [14]    static_energy
+//  [15..16] detect_dist cm LE uint16
+//
 // Engineering-mode output frame is 45 bytes:
 //  [0..3]  F4F3F2F1  header
-//  [4..5]  length LE
-//  [6]     0x01      data type (engineering)
-//  [7]     state     0=none 1=moving 2=static 3=both
-//  [8..9]  moving_dist cm  LE uint16
-//  [10]    moving_energy
-//  [11..12] static_dist cm LE uint16
-//  [13]    static_energy
-//  [14..15] detect_dist cm LE uint16
-//  [16]    0xAA
+//  [4..5]  0x23 0x00  data length = 35
+//  [6..16] as above
 //  [17]    max_moving_gate
 //  [18]    max_static_gate
 //  [19..27] moving gate energies (9 bytes)
@@ -91,8 +94,18 @@ static const uint8_t LD2410_CMD_ENABLE_ENG[] = {
 //  [38]    out pin
 //  [39..40] reserved
 //  [41..44] F8F7F6F5  tail
-#define LD2410_FRAME_LEN  45
-#define LD2410_TAIL_OFF   41
+#define LD2410_ENG_LEN   45
+#define LD2410_ENG_TAIL  41
+
+// Basic-mode output frame is 23 bytes (sent when engineering mode is not active):
+//  [0..3]  F4F3F2F1  header
+//  [4..5]  0x0D 0x00  data length = 13
+//  [6..16] as above
+//  [17]    0x55       check mark
+//  [18]    0x00       reserved
+//  [19..22] F8F7F6F5  tail
+#define LD2410_BAS_LEN   23
+#define LD2410_BAS_TAIL  19
 
 #endif // LD2410C
 
@@ -251,12 +264,12 @@ static void ws_broadcast(const char *data, size_t len)
 }
 
 // ============================================================================
-// Sensor helper: send a UART command with inter-command delay
+// Sensor helper: send a UART command
 // ============================================================================
 static void send_cmd(const uint8_t *cmd, size_t len)
 {
     uart_write_bytes(RADAR_UART_PORT, cmd, len);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(100));   // sensor needs ~100 ms to process each command
 }
 
 // ============================================================================
@@ -371,9 +384,10 @@ static void sensor_set_sensitivity(uint8_t level)
         thr, 0x00,0x00,0x00,    // static threshold
         0x04,0x03,0x02,0x01,
     };
-    send_cmd(LD2410_CMD_ENTER_CONF, sizeof(LD2410_CMD_ENTER_CONF));
-    send_cmd(cmd, sizeof(cmd));
-    send_cmd(LD2410_CMD_EXIT_CONF,  sizeof(LD2410_CMD_EXIT_CONF));
+    send_cmd(LD2410_CMD_ENTER_CONF,  sizeof(LD2410_CMD_ENTER_CONF));
+    send_cmd(cmd,                    sizeof(cmd));
+    send_cmd(LD2410_CMD_ENABLE_ENG,  sizeof(LD2410_CMD_ENABLE_ENG));  // restore eng mode after config
+    send_cmd(LD2410_CMD_EXIT_CONF,   sizeof(LD2410_CMD_EXIT_CONF));
     ESP_LOGI(TAG, "LD2410C sensitivity %d → threshold %d", level, thr);
 }
 
@@ -383,39 +397,118 @@ static void radar_read_task(void *arg)
 {
     uint8_t rx[RADAR_RX_BUF];
     char    json[320];
+    uint32_t cycles   = 0;   // total read cycles
+    uint32_t rx_total = 0;   // total bytes ever received
+
+    uint32_t frames = 0;   // total frames parsed
 
     while (1) {
         int len = uart_read_bytes(RADAR_UART_PORT, rx, sizeof(rx) - 1,
                                   pdMS_TO_TICKS(50));
-        if (len > 0) {
-            for (int i = 0; i <= len - LD2410_FRAME_LEN; i++) {
+        cycles++;
+
+        if (len <= 0) {
+            if (cycles % 143 == 0) {
+                ESP_LOGW(TAG, "No UART data after %lu cycles"
+                         " – check sensor TX wire to GPIO%d",
+                         (unsigned long)cycles, RADAR_RXD);
+            }
+        } else {
+            rx_total += len;
+            if (rx_total == (uint32_t)len) {   // very first bytes ever received
+                ESP_LOGI(TAG, "First UART RX %d bytes: "
+                         "%02x %02x %02x %02x %02x %02x %02x %02x",
+                         len,
+                         rx[0], rx[1], rx[2], rx[3],
+                         len > 4 ? rx[4] : 0, len > 5 ? rx[5] : 0,
+                         len > 6 ? rx[6] : 0, len > 7 ? rx[7] : 0);
+            }
+
+            for (int i = 0; i <= len - LD2410_BAS_LEN; i++) {
                 if (memcmp(&rx[i], LD2410_DATA_HDR, 4) != 0) continue;
-                if (memcmp(&rx[i + LD2410_TAIL_OFF], LD2410_DATA_TLR, 4) != 0) continue;
-                if (rx[i + 6] != 0x01) continue;  // engineering mode only
 
-                uint8_t  state  = rx[i + 7];
-                uint16_t m_dist = (uint16_t)(rx[i+8]  | (rx[i+9]  << 8));
-                uint8_t  m_eng  = rx[i + 10];
-                uint16_t s_dist = (uint16_t)(rx[i+11] | (rx[i+12] << 8));
-                uint8_t  s_eng  = rx[i + 13];
+                uint8_t type = rx[i + 6];
 
-                uint8_t mg[9], sg[9];
-                for (int g = 0; g < 9; g++) {
-                    mg[g] = rx[i + 19 + g];
-                    sg[g] = rx[i + 28 + g];
+                if (type == 0x01 && i + LD2410_ENG_LEN <= len) {
+                    // ---- Engineering-mode frame (45 bytes) ----
+                    if (memcmp(&rx[i + LD2410_ENG_TAIL], LD2410_DATA_TLR, 4) != 0) {
+                        ESP_LOGW(TAG, "ENG tail mismatch at %d: "
+                                 "%02x %02x %02x %02x",
+                                 i,
+                                 rx[i+LD2410_ENG_TAIL],   rx[i+LD2410_ENG_TAIL+1],
+                                 rx[i+LD2410_ENG_TAIL+2], rx[i+LD2410_ENG_TAIL+3]);
+                        continue;
+                    }
+
+                    // [7]=0xAA marker, real data starts at [8]
+                    uint8_t  state  = rx[i + 8];
+                    uint16_t m_dist = (uint16_t)(rx[i+9]  | (rx[i+10] << 8));
+                    uint8_t  m_eng  = rx[i + 11];
+                    uint16_t s_dist = (uint16_t)(rx[i+12] | (rx[i+13] << 8));
+                    uint8_t  s_eng  = rx[i + 14];
+
+                    uint8_t mg[9], sg[9];
+                    for (int g = 0; g < 9; g++) {
+                        mg[g] = rx[i + 19 + g];
+                        sg[g] = rx[i + 28 + g];
+                    }
+
+                    frames++;
+                    // Log first frame and every 50th (~5 s at 10 Hz)
+                    if (frames == 1 || frames % 50 == 0) {
+                        ESP_LOGI(TAG, "ENG #%lu state=%d md=%d me=%d sd=%d se=%d",
+                                 (unsigned long)frames,
+                                 state, m_dist, m_eng, s_dist, s_eng);
+                    }
+
+                    int n = snprintf(json, sizeof(json),
+                        "{\"t\":\"r\",\"gn\":9,"
+                        "\"mg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
+                        "\"sg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
+                        "\"state\":%d,\"md\":%d,\"me\":%d,\"sd\":%d,\"se\":%d}",
+                        mg[0],mg[1],mg[2],mg[3],mg[4],mg[5],mg[6],mg[7],mg[8],
+                        sg[0],sg[1],sg[2],sg[3],sg[4],sg[5],sg[6],sg[7],sg[8],
+                        state, m_dist, m_eng, s_dist, s_eng);
+
+                    ws_broadcast(json, n);
+                    i += LD2410_ENG_LEN - 1;
+
+                } else if (type == 0x02 && i + LD2410_BAS_LEN <= len) {
+                    // ---- Basic-mode frame (23 bytes) ----
+                    if (memcmp(&rx[i + LD2410_BAS_TAIL], LD2410_DATA_TLR, 4) != 0) {
+                        ESP_LOGW(TAG, "BAS tail mismatch at %d: "
+                                 "%02x %02x %02x %02x",
+                                 i,
+                                 rx[i+LD2410_BAS_TAIL],   rx[i+LD2410_BAS_TAIL+1],
+                                 rx[i+LD2410_BAS_TAIL+2], rx[i+LD2410_BAS_TAIL+3]);
+                        continue;
+                    }
+
+                    // [7]=0xAA marker, real data starts at [8]
+                    uint8_t  state  = rx[i + 8];
+                    uint16_t m_dist = (uint16_t)(rx[i+9]  | (rx[i+10] << 8));
+                    uint8_t  m_eng  = rx[i + 11];
+                    uint16_t s_dist = (uint16_t)(rx[i+12] | (rx[i+13] << 8));
+                    uint8_t  s_eng  = rx[i + 14];
+
+                    frames++;
+                    if (frames == 1 || frames % 50 == 0) {
+                        ESP_LOGI(TAG, "BAS #%lu state=%d md=%d me=%d sd=%d se=%d",
+                                 (unsigned long)frames,
+                                 state, m_dist, m_eng, s_dist, s_eng);
+                    }
+
+                    // No per-gate energies in basic mode; send zero arrays.
+                    int n = snprintf(json, sizeof(json),
+                        "{\"t\":\"r\",\"gn\":9,"
+                        "\"mg\":[0,0,0,0,0,0,0,0,0],"
+                        "\"sg\":[0,0,0,0,0,0,0,0,0],"
+                        "\"state\":%d,\"md\":%d,\"me\":%d,\"sd\":%d,\"se\":%d}",
+                        state, m_dist, m_eng, s_dist, s_eng);
+
+                    ws_broadcast(json, n);
+                    i += LD2410_BAS_LEN - 1;
                 }
-
-                int n = snprintf(json, sizeof(json),
-                    "{\"t\":\"r\",\"gn\":9,"
-                    "\"mg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
-                    "\"sg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
-                    "\"state\":%d,\"md\":%d,\"me\":%d,\"sd\":%d,\"se\":%d}",
-                    mg[0],mg[1],mg[2],mg[3],mg[4],mg[5],mg[6],mg[7],mg[8],
-                    sg[0],sg[1],sg[2],sg[3],sg[4],sg[5],sg[6],sg[7],sg[8],
-                    state, m_dist, m_eng, s_dist, s_eng);
-
-                ws_broadcast(json, n);
-                i += LD2410_FRAME_LEN - 1;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(20));
