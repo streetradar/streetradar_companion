@@ -471,6 +471,7 @@ static void radar_read_task(void *arg)
                         state, m_dist, m_eng, s_dist, s_eng);
 
                     ws_broadcast(json, n);
+                    printf("%s\n", json);
                     i += LD2410_ENG_LEN - 1;
 
                 } else if (type == 0x02 && i + LD2410_BAS_LEN <= len) {
@@ -507,6 +508,7 @@ static void radar_read_task(void *arg)
                         state, m_dist, m_eng, s_dist, s_eng);
 
                     ws_broadcast(json, n);
+                    printf("%s\n", json);
                     i += LD2410_BAS_LEN - 1;
                 }
             }
@@ -600,6 +602,7 @@ static void radar_read_task(void *arg)
                     state, dist);
 
                 ws_broadcast(json, n);
+                printf("%s\n", json);
                 i += LD2420_FRAME_LEN - 1;
             }
         }

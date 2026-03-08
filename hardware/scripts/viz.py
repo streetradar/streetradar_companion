@@ -1,3 +1,4 @@
+import json
 import serial
 import matplotlib.pyplot as plt
 import numpy as np
@@ -34,23 +35,24 @@ def update(frame):
     if ser.in_waiting > 0:
         try:
             line = ser.readline().decode('utf-8').strip()
-            if line.startswith("RADAR:"):
-                # Split moving and stationary groups
-                parts = line.split(":")[1].split("|")
-                m_energies = [int(v) for v in parts[0].split(",")]
-                s_energies = [int(v) for v in parts[1].split(",")]
+            data = json.loads(line)
+            if data.get('t') != 'r':
+                return mov_rings + stat_rings
 
-                # Update Moving Rings (Left)
-                for i, en in enumerate(m_energies):
-                    alpha = max(0.1, en / 100.0)
-                    mov_rings[i].set_alpha(alpha)
-                    mov_rings[i].set_facecolor('red' if en > 50 else 'cyan')
+            m_energies = data['mg']
+            s_energies = data['sg']
 
-                # Update Stationary Rings (Right)
-                for i, en in enumerate(s_energies):
-                    alpha = max(0.1, en / 100.0)
-                    stat_rings[i].set_alpha(alpha)
-                    stat_rings[i].set_facecolor('yellow' if en > 50 else 'green')
+            # Update Moving Rings (Left)
+            for i, en in enumerate(m_energies):
+                alpha = max(0.1, en / 100.0)
+                mov_rings[i].set_alpha(alpha)
+                mov_rings[i].set_facecolor('red' if en > 50 else 'cyan')
+
+            # Update Stationary Rings (Right)
+            for i, en in enumerate(s_energies):
+                alpha = max(0.1, en / 100.0)
+                stat_rings[i].set_alpha(alpha)
+                stat_rings[i].set_facecolor('yellow' if en > 50 else 'green')
         except:
             pass
     return mov_rings + stat_rings
