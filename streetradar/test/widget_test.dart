@@ -1,30 +1,36 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
-import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:streetradar/main.dart';
+import 'package:streetradar/services/esp32_service.dart';
+import 'package:streetradar/services/yolo_controller.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  testWidgets('app exposes home, radar, detect, and alerts tabs', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider(create: (_) => Esp32Service()),
+          ChangeNotifierProxyProvider<Esp32Service, YoloController>(
+            create: (_) => YoloController(),
+            update: (_, esp32, controller) {
+              controller ??= YoloController();
+              controller.attachDevice(esp32);
+              return controller;
+            },
+          ),
+        ],
+        child: const StreetRadarApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    expect(find.text('StreetRadar'), findsOneWidget);
+    expect(find.text('Home'), findsWidgets);
+    expect(find.text('Radar'), findsWidgets);
+    expect(find.text('Detect'), findsWidgets);
+    expect(find.text('Alerts'), findsWidgets);
   });
 }

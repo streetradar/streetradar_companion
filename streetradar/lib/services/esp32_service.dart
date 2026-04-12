@@ -1,8 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:wifi_iot/wifi_iot.dart';
+
 import '../models/radar_data.dart';
 
 enum DeviceConnectionState {
@@ -13,33 +17,39 @@ enum DeviceConnectionState {
 }
 
 class Esp32Service extends ChangeNotifier {
-  static const _ssid   = 'StreetRadar_AP';
-  static const _wsUrl  = 'ws://192.168.4.1/ws';
+  static const String ssid = 'StreetRadar_AP';
+  static const String host = '192.168.4.1';
+  static final Uri _wsUri = Uri.parse('ws://$host/ws');
+  static final Uri _captureUri = Uri.parse('http://$host/capture.jpg');
+  static final Uri _healthUri = Uri.parse('http://$host/health');
+
+  final HttpClient _httpClient = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 4);
 
   DeviceConnectionState _connState = DeviceConnectionState.disconnected;
-  RadarData?   _latestData;
-  int          _sensitivity = 50;
-  String?      _errorMessage;
-  final List<AlertEvent> _alerts = [];
+  RadarData? _latestData;
+  int _sensitivity = 50;
+  String? _errorMessage;
+  Map<String, dynamic>? _deviceHealth;
 
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _sub;
-  Timer?  _reconnectTimer;
-  int     _reconnectAttempts = 0;
+  Timer? _reconnectTimer;
+  int _reconnectAttempts = 0;
   static const _maxReconnectAttempts = 5;
 
-  // ---- Getters -------------------------------------------------------
-  DeviceConnectionState get connState   => _connState;
-  RadarData?            get latestData  => _latestData;
-  int                   get sensitivity => _sensitivity;
-  String?               get errorMessage => _errorMessage;
-  List<AlertEvent>      get alerts       => List.unmodifiable(_alerts);
+  DeviceConnectionState get connState => _connState;
+  RadarData? get latestData => _latestData;
+  int get sensitivity => _sensitivity;
+  String? get errorMessage => _errorMessage;
+  Map<String, dynamic>? get deviceHealth => _deviceHealth;
 
   bool get isConnected => _connState == DeviceConnectionState.connected;
 
-  // ---- Connect -------------------------------------------------------
   Future<void> connect() async {
-    if (_connState != DeviceConnectionState.disconnected) return;
+    if (_connState != DeviceConnectionState.disconnected) {
+      return;
+    }
 
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
@@ -47,47 +57,44 @@ class Esp32Service extends ChangeNotifier {
     _setError(null);
     _setState(DeviceConnectionState.connectingWifi);
 
-    // Release any leftover Wi-Fi binding from a previous session so Android
-    // doesn't treat the network as "already connected" and refuse to rejoin.
-    try { await WiFiForIoTPlugin.forceWifiUsage(false); } catch (_) {}
-    try { await WiFiForIoTPlugin.disconnect(); } catch (_) {}
+    try {
+      await WiFiForIoTPlugin.forceWifiUsage(false);
+    } catch (_) {}
+    try {
+      await WiFiForIoTPlugin.disconnect();
+    } catch (_) {}
+
     await Future<void>.delayed(const Duration(milliseconds: 500));
 
-    // Connect the phone's Wi-Fi to the ESP32 access point.
-    // withInternet: false prevents Android from switching back to cellular
-    // just because the hotspot has no internet.
     bool ok = false;
     try {
       ok = await WiFiForIoTPlugin.connect(
-        _ssid,
+        ssid,
         password: '',
         security: NetworkSecurity.NONE,
         withInternet: false,
-      ) ?? false;
+      );
     } catch (e) {
       _setError('Wi-Fi error: $e');
     }
 
     if (!ok) {
       _setState(DeviceConnectionState.disconnected);
-      _setError('Could not connect to $_ssid. Make sure the device is powered on.');
+      _setError(
+        'Could not connect to $ssid. Make sure the device is powered on.',
+      );
       return;
     }
 
-    // Force ALL socket traffic (including Dart's dart:io sockets) through the
-    // ESP32 Wi-Fi network. On Android 10+, bindProcessToNetwork is required
-    // or the OS routes WebSocket traffic through the default network (cellular).
     try {
       await WiFiForIoTPlugin.forceWifiUsage(true);
     } catch (_) {}
 
-    // Give the DHCP client time to obtain 192.168.4.x (ESP32 DHCP can be slow).
     await Future<void>.delayed(const Duration(seconds: 3));
-
     _setState(DeviceConnectionState.connectingWs);
 
     try {
-      _channel = WebSocketChannel.connect(Uri.parse(_wsUrl));
+      _channel = WebSocketChannel.connect(_wsUri);
       await _channel!.ready;
     } catch (e) {
       _setError('WebSocket error: $e');
@@ -99,76 +106,93 @@ class Esp32Service extends ChangeNotifier {
     _sub = _channel!.stream.listen(
       _onMessage,
       onError: (_) => _handleWsClose(),
-      onDone:  _handleWsClose,
+      onDone: _handleWsClose,
     );
 
     _setState(DeviceConnectionState.connected);
-    _sendSensitivity(_sensitivity); // sync slider to device
+    _sendSensitivity(_sensitivity);
+    unawaited(refreshHealth());
   }
 
-  // ---- Disconnect ----------------------------------------------------
   Future<void> disconnect() async {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _reconnectAttempts = 0;
     _cleanupWs();
+    _deviceHealth = null;
     _setState(DeviceConnectionState.disconnected);
+
     try {
-      await WiFiForIoTPlugin.forceWifiUsage(false); // restore default routing
+      await WiFiForIoTPlugin.forceWifiUsage(false);
     } catch (_) {}
     try {
       await WiFiForIoTPlugin.disconnect();
     } catch (_) {}
   }
 
-  // ---- Sensitivity ---------------------------------------------------
   void setSensitivity(int level) {
     _sensitivity = level.clamp(0, 100);
-    if (isConnected) _sendSensitivity(_sensitivity);
+    if (isConnected) {
+      _sendSensitivity(_sensitivity);
+    }
     notifyListeners();
   }
 
-  // ---- Internal ------------------------------------------------------
-  void _onMessage(dynamic raw) {
-    if (raw is! String) return;
+  Future<Uint8List> fetchCapture() async {
+    if (!isConnected) {
+      throw StateError('ESP32 is not connected');
+    }
+
+    final request = await _httpClient.getUrl(_captureUri);
+    request.headers.set(HttpHeaders.acceptHeader, 'image/jpeg');
+    final response = await request.close();
+    if (response.statusCode != HttpStatus.ok) {
+      throw HttpException(
+        'Capture request failed with ${response.statusCode}',
+        uri: _captureUri,
+      );
+    }
+
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response) {
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
+  Future<void> refreshHealth() async {
+    if (!isConnected) {
+      return;
+    }
+
     try {
-      final Map<String, dynamic> json = jsonDecode(raw);
-      if (json['t'] == 'r') {
-        _latestData = RadarData.fromJson(json);
-        _checkAlerts(_latestData!);
+      final request = await _httpClient.getUrl(_healthUri);
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final response = await request.close();
+      if (response.statusCode != HttpStatus.ok) {
+        return;
+      }
+      final body = await utf8.decoder.bind(response).join();
+      final json = jsonDecode(body);
+      if (json is Map<String, dynamic>) {
+        _deviceHealth = json;
         notifyListeners();
       }
     } catch (_) {}
   }
 
-  void _checkAlerts(RadarData data) {
-    if (data.targetState == TargetState.none) return;
+  void _onMessage(dynamic raw) {
+    if (raw is! String) {
+      return;
+    }
 
-    final distCm = data.movingDistCm > 0 ? data.movingDistCm : data.staticDistCm;
-    if (distCm <= 0) return;
-
-    // Alert threshold scales with sensitivity: at 100% alert up to 5 m,
-    // at 0% only alert within 0.5 m.
-    final thresholdCm = 50 + (_sensitivity * 450 ~/ 100);
-    if (distCm > thresholdCm) return;
-
-    final severity = distCm < 100
-        ? AlertSeverity.critical
-        : distCm < 200
-            ? AlertSeverity.warning
-            : AlertSeverity.info;
-
-    _alerts.insert(
-      0,
-      AlertEvent(
-        timestamp: DateTime.now(),
-        distanceCm: distCm,
-        isMoving: data.hasMovingTarget,
-        severity: severity,
-      ),
-    );
-    if (_alerts.length > 200) _alerts.removeLast();
-    notifyListeners();
+    try {
+      final Map<String, dynamic> json = jsonDecode(raw);
+      if (json['t'] == 'r') {
+        _latestData = RadarData.fromJson(json);
+        notifyListeners();
+      }
+    } catch (_) {}
   }
 
   void _sendSensitivity(int level) {
@@ -179,49 +203,54 @@ class Esp32Service extends ChangeNotifier {
     _cleanupWs();
 
     if (_reconnectAttempts < _maxReconnectAttempts) {
-      // Keep the Wi-Fi association; just reconnect the WebSocket after a short
-      // pause. This recovers from ECONNRESET (Android Doze / battery opt.)
-      // without the full 3-second DHCP wait.
       _reconnectAttempts++;
       _setState(DeviceConnectionState.connectingWs);
-      _setError('Connection lost. Reconnecting… ($_reconnectAttempts/$_maxReconnectAttempts)');
+      _setError(
+        'Connection lost. Reconnecting... ($_reconnectAttempts/$_maxReconnectAttempts)',
+      );
       _reconnectTimer = Timer(const Duration(seconds: 2), _reconnectWsOnly);
     } else {
-      // Gave up after _maxReconnectAttempts – let the user decide.
       _reconnectAttempts = 0;
+      _deviceHealth = null;
       _setState(DeviceConnectionState.disconnected);
-      _setError('Connection lost after $_maxReconnectAttempts attempts. Tap Connect to retry.');
-      // Release the process-level Wi-Fi binding now that we're fully giving up.
-      WiFiForIoTPlugin.forceWifiUsage(false).catchError((_) {});
+      _setError(
+        'Connection lost after $_maxReconnectAttempts attempts. Tap Connect to retry.',
+      );
+      unawaited(
+        WiFiForIoTPlugin.forceWifiUsage(false).catchError((_) => false),
+      );
     }
   }
 
   Future<void> _reconnectWsOnly() async {
     _reconnectTimer = null;
-    // Guard: user may have called disconnect() while timer was pending.
-    if (_connState == DeviceConnectionState.disconnected) return;
-
-    // Re-apply network binding in case Android dropped it during the reset.
-    try { await WiFiForIoTPlugin.forceWifiUsage(true); } catch (_) {}
+    if (_connState == DeviceConnectionState.disconnected) {
+      return;
+    }
 
     try {
-      _channel = WebSocketChannel.connect(Uri.parse(_wsUrl));
+      await WiFiForIoTPlugin.forceWifiUsage(true);
+    } catch (_) {}
+
+    try {
+      _channel = WebSocketChannel.connect(_wsUri);
       await _channel!.ready;
     } catch (_) {
-      _handleWsClose(); // increments counter and schedules next retry
+      _handleWsClose();
       return;
     }
 
     _sub = _channel!.stream.listen(
       _onMessage,
       onError: (_) => _handleWsClose(),
-      onDone:  _handleWsClose,
+      onDone: _handleWsClose,
     );
 
     _reconnectAttempts = 0;
     _setError(null);
     _setState(DeviceConnectionState.connected);
     _sendSensitivity(_sensitivity);
+    unawaited(refreshHealth());
   }
 
   void _cleanupWs() {
@@ -231,8 +260,8 @@ class Esp32Service extends ChangeNotifier {
     _channel = null;
   }
 
-  void _setState(DeviceConnectionState s) {
-    _connState = s;
+  void _setState(DeviceConnectionState state) {
+    _connState = state;
     notifyListeners();
   }
 
@@ -245,6 +274,7 @@ class Esp32Service extends ChangeNotifier {
   void dispose() {
     _reconnectTimer?.cancel();
     _cleanupWs();
+    _httpClient.close(force: true);
     super.dispose();
   }
 }

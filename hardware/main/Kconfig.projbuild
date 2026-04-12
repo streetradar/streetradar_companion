@@ -20,4 +20,26 @@ menu "StreetRadar Configuration"
 
     endchoice
 
+    config STREETRADAR_RADAR_TX_PIN
+        int "Radar UART TX GPIO"
+        default 43
+        help
+            Default XIAO ESP32S3 Sense UART TX pin for the external radar module.
+            The camera occupies GPIOs 10-18, 38-40, 47, and 48, so the previous
+            ESP32 defaults (16/17) are no longer available.
+
+    config STREETRADAR_RADAR_RX_PIN
+        int "Radar UART RX GPIO"
+        default 44
+        help
+            Default XIAO ESP32S3 Sense UART RX pin for the external radar module.
+
+    config STREETRADAR_CAMERA_JPEG_QUALITY
+        int "Camera JPEG quality"
+        range 10 30
+        default 14
+        help
+            Lower numbers are higher quality and larger frames. The default is a
+            balanced setting for Wi-Fi transfer plus mobile-side inference.
+
 endmenu

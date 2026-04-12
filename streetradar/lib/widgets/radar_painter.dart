@@ -57,15 +57,29 @@ class RadarPainter extends CustomPainter {
       // Glowing fill for moving targets (red arc in rear half)
       if (movE > sensitivityThreshold) {
         final alpha = ((movE / 100.0) * 180).toInt().clamp(0, 200);
-        _drawArc(canvas, cx, cy, r - gateR * 0.5, gateR * 0.85,
-            const Color(0xFFE53935), alpha);
+        _drawArc(
+          canvas,
+          cx,
+          cy,
+          r - gateR * 0.5,
+          gateR * 0.85,
+          const Color(0xFFE53935),
+          alpha,
+        );
       }
 
       // Glowing fill for stationary targets (blue arc in rear half)
       if (staE > sensitivityThreshold) {
         final alpha = ((staE / 100.0) * 140).toInt().clamp(0, 160);
-        _drawArc(canvas, cx, cy, r - gateR * 0.5, gateR * 0.85,
-            const Color(0xFF1565C0), alpha);
+        _drawArc(
+          canvas,
+          cx,
+          cy,
+          r - gateR * 0.5,
+          gateR * 0.85,
+          const Color(0xFF1565C0),
+          alpha,
+        );
       }
     }
 
@@ -83,14 +97,11 @@ class RadarPainter extends CustomPainter {
 
     // ---- Distance labels ---------------------------------------------------
     final gateWidthM = data?.gateWidthM ?? 0.75;
-    final labelStyle = TextStyle(
-      color: Colors.blueGrey.shade400,
-      fontSize: 9,
-    );
+    final labelStyle = TextStyle(color: Colors.blueGrey.shade400, fontSize: 9);
     for (int g = 2; g <= gates; g += 2) {
-      final r     = gateR * g;
+      final r = gateR * g;
       final label = '${(g * gateWidthM).toStringAsFixed(1)} m';
-      final tp    = TextPainter(
+      final tp = TextPainter(
         text: TextSpan(text: label, style: labelStyle),
         textDirection: TextDirection.ltr,
       )..layout();
@@ -100,7 +111,7 @@ class RadarPainter extends CustomPainter {
     // ---- Nearest object dot ------------------------------------------------
     if (data != null && data!.nearestDistanceM > 0) {
       final distM = data!.nearestDistanceM.clamp(0.0, data!.maxRangeM);
-      final dotR  = (distM / data!.maxRangeM) * maxR;
+      final dotR = (distM / data!.maxRangeM) * maxR;
       // Place dot directly "behind" the cyclist (bottom of canvas = rear)
       final dotY = cy + dotR;
 
@@ -115,11 +126,7 @@ class RadarPainter extends CustomPainter {
         Paint()..color = color.withValues(alpha: 0.3),
       );
       // Inner dot
-      canvas.drawCircle(
-        Offset(cx, dotY),
-        6,
-        Paint()..color = color,
-      );
+      canvas.drawCircle(Offset(cx, dotY), 6, Paint()..color = color);
     }
 
     // ---- Cyclist icon (centre) ---------------------------------------------
@@ -127,18 +134,28 @@ class RadarPainter extends CustomPainter {
   }
 
   // Semi-circle arc in the rear half (bottom) at radius [innerR, innerR+width]
-  void _drawArc(Canvas canvas, double cx, double cy, double innerR,
-      double width, Color color, int alpha) {
-    final rect = Rect.fromCircle(center: Offset(cx, cy), radius: innerR + width);
+  void _drawArc(
+    Canvas canvas,
+    double cx,
+    double cy,
+    double innerR,
+    double width,
+    Color color,
+    int alpha,
+  ) {
+    final rect = Rect.fromCircle(
+      center: Offset(cx, cy),
+      radius: innerR + width,
+    );
     canvas.drawArc(
       rect,
-      0,       // start at right
+      0, // start at right
       math.pi, // half circle (bottom)
       false,
       Paint()
-        ..style      = PaintingStyle.stroke
+        ..style = PaintingStyle.stroke
         ..strokeWidth = width
-        ..color      = color.withValues(alpha: alpha / 255.0),
+        ..color = color.withValues(alpha: alpha / 255.0),
     );
   }
 

@@ -2,17 +2,30 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:streetradar/models/radar_data.dart';
-import 'services/esp32_service.dart';
+
 import 'screens/home_screen.dart';
-import 'screens/radar_screen.dart';
+import 'screens/detection_screen.dart';
 import 'screens/alerts_screen.dart';
+import 'screens/radar_screen.dart';
+import 'services/esp32_service.dart';
+import 'services/yolo_controller.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   runApp(
-    ChangeNotifierProvider(
-      create: (_) => Esp32Service(),
+    MultiProvider(
+      providers: [
+        ChangeNotifierProvider(create: (_) => Esp32Service()),
+        ChangeNotifierProxyProvider<Esp32Service, YoloController>(
+          create: (_) => YoloController(),
+          update: (_, esp32, controller) {
+            controller ??= YoloController();
+            controller.attachDevice(esp32);
+            return controller;
+          },
+        ),
+      ],
       child: const StreetRadarApp(),
     ),
   );
@@ -49,12 +62,17 @@ class _Shell extends StatefulWidget {
 class _ShellState extends State<_Shell> {
   int _index = 0;
 
-  static const _screens = [HomeScreen(), RadarScreen(), AlertsScreen()];
+  static const _screens = [
+    HomeScreen(),
+    RadarScreen(),
+    DetectionScreen(),
+    AlertsScreen(),
+  ];
 
   @override
   Widget build(BuildContext context) {
     // Show alert badge on the Alerts tab
-    final alertCount = context.select<Esp32Service, int>(
+    final alertCount = context.select<YoloController, int>(
       (s) => s.alerts.where((a) => a.severity == AlertSeverity.critical).length,
     );
 
@@ -76,6 +94,11 @@ class _ShellState extends State<_Shell> {
             icon: Icon(Icons.radar_outlined),
             selectedIcon: Icon(Icons.radar),
             label: 'Radar',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.videocam_outlined),
+            selectedIcon: Icon(Icons.videocam),
+            label: 'Detect',
           ),
           NavigationDestination(
             icon: Badge(
