@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:permission_handler/permission_handler.dart';
-import '../services/esp32_service.dart';
+
 import '../models/radar_data.dart';
+import '../services/esp32_service.dart';
+import '../services/yolo_controller.dart';
 
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
@@ -10,6 +12,7 @@ class HomeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final svc = context.watch<Esp32Service>();
+    final yolo = context.watch<YoloController>();
     return Scaffold(
       backgroundColor: const Color(0xFF0D1117),
       body: SafeArea(
@@ -20,11 +23,11 @@ class HomeScreen extends StatelessWidget {
             children: [
               _Greeting(svc: svc),
               const SizedBox(height: 16),
-              _SafetyScoreCard(svc: svc),
+              _SafetyScoreCard(alerts: yolo.alerts),
               const SizedBox(height: 16),
-              _StatsRow(svc: svc),
+              _StatsRow(alerts: yolo.alerts),
               const SizedBox(height: 16),
-              _DeviceStatusCard(svc: svc),
+              _DeviceStatusCard(svc: svc, yolo: yolo),
               const SizedBox(height: 12),
               if (svc.errorMessage != null) _ErrorBanner(svc: svc),
             ],
@@ -141,11 +144,10 @@ class _ConnectButton extends StatelessWidget {
 
 // ---- Safety score ----------------------------------------------------------
 class _SafetyScoreCard extends StatelessWidget {
-  final Esp32Service svc;
-  const _SafetyScoreCard({required this.svc});
+  final List<AlertEvent> alerts;
+  const _SafetyScoreCard({required this.alerts});
 
   int _score() {
-    final alerts = svc.alerts;
     if (alerts.isEmpty) return 100;
     final recent = alerts
         .where((a) => DateTime.now().difference(a.timestamp).inMinutes < 30)
@@ -213,16 +215,16 @@ class _SafetyScoreCard extends StatelessWidget {
 
 // ---- Stats row -------------------------------------------------------------
 class _StatsRow extends StatelessWidget {
-  final Esp32Service svc;
-  const _StatsRow({required this.svc});
+  final List<AlertEvent> alerts;
+  const _StatsRow({required this.alerts});
 
   @override
   Widget build(BuildContext context) {
-    final total = svc.alerts.length;
-    final critical = svc.alerts
+    final total = alerts.length;
+    final critical = alerts
         .where((a) => a.severity == AlertSeverity.critical)
         .length;
-    final warnings = svc.alerts
+    final warnings = alerts
         .where((a) => a.severity == AlertSeverity.warning)
         .length;
 
@@ -289,7 +291,8 @@ class _StatChip extends StatelessWidget {
 // ---- Device status card ----------------------------------------------------
 class _DeviceStatusCard extends StatelessWidget {
   final Esp32Service svc;
-  const _DeviceStatusCard({required this.svc});
+  final YoloController yolo;
+  const _DeviceStatusCard({required this.svc, required this.yolo});
 
   @override
   Widget build(BuildContext context) {
@@ -341,7 +344,7 @@ class _DeviceStatusCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Text(
-                    'StreetRadar Sensor',
+                    'StreetRadar XIAO',
                     style: TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.w500,
@@ -385,6 +388,33 @@ class _DeviceStatusCard extends StatelessWidget {
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Icon(
+                  Icons.photo_camera,
+                  color: Colors.blueGrey.shade400,
+                  size: 14,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  yolo.isRunning
+                      ? 'ESP32 camera feed active'
+                      : 'Connect and open Detect to start vision',
+                  style: TextStyle(
+                    color: Colors.blueGrey.shade400,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+            if (svc.deviceHealth != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Board: ${svc.deviceHealth!['board']}  |  Radar: ${svc.deviceHealth!['sensor']}',
+                style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 11),
+              ),
+            ],
           ],
         ],
       ),

@@ -132,20 +132,24 @@ class _NearbyList extends StatelessWidget {
 
     final items = <_ObjectItem>[];
     if (data!.movingDistCm > 0) {
-      items.add(_ObjectItem(
-        label: 'Moving Object',
-        distM: data!.movingDistCm / 100.0,
-        energy: data!.movingEnergy,
-        isMoving: true,
-      ));
+      items.add(
+        _ObjectItem(
+          label: 'Moving Object',
+          distM: data!.movingDistCm / 100.0,
+          energy: data!.movingEnergy,
+          isMoving: true,
+        ),
+      );
     }
     if (data!.staticDistCm > 0) {
-      items.add(_ObjectItem(
-        label: 'Stationary Object',
-        distM: data!.staticDistCm / 100.0,
-        energy: data!.staticEnergy,
-        isMoving: false,
-      ));
+      items.add(
+        _ObjectItem(
+          label: 'Stationary Object',
+          distM: data!.staticDistCm / 100.0,
+          energy: data!.staticEnergy,
+          isMoving: false,
+        ),
+      );
     }
 
     return Column(
@@ -173,11 +177,12 @@ class _ObjectItem {
   final double distM;
   final int energy;
   final bool isMoving;
-  const _ObjectItem(
-      {required this.label,
-      required this.distM,
-      required this.energy,
-      required this.isMoving});
+  const _ObjectItem({
+    required this.label,
+    required this.distM,
+    required this.energy,
+    required this.isMoving,
+  });
 }
 
 class _ObjectRow extends StatelessWidget {
@@ -211,7 +216,10 @@ class _ObjectRow extends StatelessWidget {
           Text(
             '${item.distM.toStringAsFixed(1)} m',
             style: TextStyle(
-                color: color, fontSize: 13, fontWeight: FontWeight.bold),
+              color: color,
+              fontSize: 13,
+              fontWeight: FontWeight.bold,
+            ),
           ),
           const SizedBox(width: 10),
           // Energy bar
@@ -252,9 +260,10 @@ class _SensitivityBar extends StatelessWidget {
               Text(
                 '${svc.sensitivity}%',
                 style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13),
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 13,
+                ),
               ),
             ],
           ),
@@ -265,8 +274,7 @@ class _SensitivityBar extends StatelessWidget {
               thumbColor: Colors.white,
               overlayColor: Colors.blueAccent.withValues(alpha: 0.2),
               trackHeight: 4,
-              thumbShape:
-                  const RoundSliderThumbShape(enabledThumbRadius: 8),
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
             ),
             child: Slider(
               value: svc.sensitivity.toDouble(),
@@ -279,12 +287,14 @@ class _SensitivityBar extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text('Less sensitive',
-                  style: TextStyle(
-                      color: Colors.blueGrey.shade500, fontSize: 10)),
-              Text('More sensitive',
-                  style: TextStyle(
-                      color: Colors.blueGrey.shade500, fontSize: 10)),
+              Text(
+                'Less sensitive',
+                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 10),
+              ),
+              Text(
+                'More sensitive',
+                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 10),
+              ),
             ],
           ),
         ],

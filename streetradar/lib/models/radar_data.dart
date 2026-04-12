@@ -7,8 +7,9 @@ class RadarData {
   /// LD2410C = 9,  LD2420 = 16
   final int gateCount;
 
-  final List<int> movingGates;   // per-gate moving energy   (0-100)
-  final List<int> staticGates;   // per-gate stationary energy (0-100; zeros for LD2420)
+  final List<int> movingGates; // per-gate moving energy   (0-100)
+  final List<int>
+  staticGates; // per-gate stationary energy (0-100; zeros for LD2420)
 
   final TargetState targetState;
   final int movingDistCm;
@@ -65,28 +66,33 @@ enum AlertSeverity { info, warning, critical }
 
 class AlertEvent {
   final DateTime timestamp;
-  final int distanceCm;
-  final bool isMoving;
+  final String objectLabel;
+  final double distanceM;
+  final double confidence;
+  final bool usesRadarDistance;
   final AlertSeverity severity;
 
   const AlertEvent({
     required this.timestamp,
-    required this.distanceCm,
-    required this.isMoving,
+    required this.objectLabel,
+    required this.distanceM,
+    required this.confidence,
+    required this.usesRadarDistance,
     required this.severity,
   });
 
   String get title {
     switch (severity) {
       case AlertSeverity.critical:
-        return 'Close Object Detected';
+        return '$objectLabel dangerously close';
       case AlertSeverity.warning:
-        return 'Object Approaching';
+        return '$objectLabel nearby';
       case AlertSeverity.info:
-        return 'Object Detected';
+        return '$objectLabel detected';
     }
   }
 
   String get subtitle =>
-      '${isMoving ? "Moving" : "Stationary"} object ${(distanceCm / 100).toStringAsFixed(1)} m away';
+      '${distanceM.toStringAsFixed(1)} m away, ${(confidence * 100).toStringAsFixed(0)}% confidence'
+      '${usesRadarDistance ? ", radar-backed" : ", vision-estimated"}';
 }

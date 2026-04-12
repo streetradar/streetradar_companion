@@ -1,0 +1,5 @@
+{
+  "last_turn_at": "2026-04-12T02:01:36.743Z",
+  "turn_count": 13,
+  "last_agent_output": "Switched the app to `ultralytics_yolo` with your `assets/yolo/model16.tflite` model.\n\nKey changes:\n-"
+}
