@@ -47,14 +47,14 @@ static const char *TAG = "StreetRadar";
 #define AP_PASS         ""
 #define AP_CHANNEL      1
 #define AP_MAX_CONN     4
-#define AP_BEACON_MS    300
-#define WIFI_TX_POWER   40   // 10 dBm in 0.25 dBm units
+#define AP_BEACON_MS    100
+#define WIFI_TX_POWER   78   // 19.5 dBm in 0.25 dBm units
 
 // ============================================================================
 // WebSocket / HTTP server
 // ============================================================================
 #define MAX_WS_CLIENTS  4
-#define HTTP_MAX_OPEN_SOCKETS  4
+#define HTTP_MAX_OPEN_SOCKETS  5
 
 // ============================================================================
 // XIAO ESP32S3 Sense radar UART defaults
@@ -182,13 +182,13 @@ static const char *camera_frame_size_name(framesize_t size)
 static void pm_init(void)
 {
     esp_pm_config_t pm = {
-        .max_freq_mhz = 160,
+        .max_freq_mhz = 240,
         .min_freq_mhz = 80,
         .light_sleep_enable = false,
     };
     esp_err_t err = esp_pm_configure(&pm);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "CPU freq scaling enabled: 80-160 MHz");
+        ESP_LOGI(TAG, "CPU freq scaling enabled: 80-240 MHz");
     } else {
         ESP_LOGW(TAG, "CONFIG_PM_ENABLE not set; power management disabled");
     }
@@ -272,8 +272,8 @@ static void camera_init(void)
         .pixel_format = PIXFORMAT_JPEG,
         .frame_size = frame_size,
         .jpeg_quality = jpeg_quality,
-        .fb_count = 1,
-        .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
+        .fb_count = has_psram ? 2 : 1,
+        .grab_mode = has_psram ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY,
         .fb_location = has_psram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM,
     };
 
@@ -404,6 +404,35 @@ static esp_err_t capture_handler(httpd_req_t *req)
     return err;
 }
 
+static esp_err_t stream_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=frame");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    char part_hdr[64];
+    esp_err_t err = ESP_OK;
+
+    while (err == ESP_OK) {
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (fb == NULL || !camera_fb_has_jpeg_soi(fb)) {
+            if (fb) esp_camera_fb_return(fb);
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
+        int hlen = snprintf(part_hdr, sizeof(part_hdr),
+            "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", fb->len);
+
+        err = httpd_resp_send_chunk(req, "\r\n--frame\r\n", 12);
+        if (err == ESP_OK) err = httpd_resp_send_chunk(req, part_hdr, hlen);
+        if (err == ESP_OK) err = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
+        esp_camera_fb_return(fb);
+    }
+
+    return ESP_OK;
+}
+
 static esp_err_t health_handler(httpd_req_t *req)
 {
     char body[256];
@@ -500,6 +529,13 @@ static void start_webserver(void)
         .is_websocket = false,
     };
 
+    httpd_uri_t stream_uri = {
+        .uri = "/stream",
+        .method = HTTP_GET,
+        .handler = stream_handler,
+        .is_websocket = false,
+    };
+
     httpd_uri_t health_uri = {
         .uri = "/health",
         .method = HTTP_GET,
@@ -509,9 +545,10 @@ static void start_webserver(void)
 
     httpd_register_uri_handler(server, &ws_uri);
     httpd_register_uri_handler(server, &capture_uri);
+    httpd_register_uri_handler(server, &stream_uri);
     httpd_register_uri_handler(server, &health_uri);
 
-    ESP_LOGI(TAG, "HTTP endpoints: ws://192.168.4.1/ws http://192.168.4.1/capture.jpg");
+    ESP_LOGI(TAG, "HTTP endpoints: ws://192.168.4.1/ws  /stream  /capture.jpg");
 }
 
 // ============================================================================

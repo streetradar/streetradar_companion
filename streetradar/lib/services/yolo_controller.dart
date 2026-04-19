@@ -303,6 +303,9 @@ class YoloController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // Set to true to re-enable YOLO inference.
+  static const bool _inferenceEnabled = false;
+
   Future<void> _frameLoop() async {
     while (!_disposed &&
         _shouldRun &&
@@ -318,7 +321,9 @@ class YoloController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 600));
       }
 
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (_inferenceEnabled) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
     }
 
     _loopRunning = false;
@@ -335,34 +340,40 @@ class YoloController extends ChangeNotifier {
 
     final imageSize = await _decodeJpegSize(bytes);
 
-    final predictWatch = Stopwatch()..start();
-    final resultMap = await _yolo!.predict(
-      bytes,
-      confidenceThreshold: YoloConfig.confThreshold,
-      iouThreshold: YoloConfig.iouThreshold,
-    );
-    predictWatch.stop();
+    int inferenceMs = 0;
+    List<Detection> detections = [];
 
-    final results = YOLODetectionResults.fromMap(resultMap);
-    final detections = fuseRadarDistance(
-      mapYoloResultsToDetections(
-        results.detections,
-        imageSize.width,
-        imageSize.height,
-        _estimateDistance,
-      ),
-      _device!.latestData,
-    );
+    if (_inferenceEnabled) {
+      final predictWatch = Stopwatch()..start();
+      final resultMap = await _yolo!.predict(
+        bytes,
+        confidenceThreshold: YoloConfig.confThreshold,
+        iouThreshold: YoloConfig.iouThreshold,
+      );
+      predictWatch.stop();
 
-    _appendAlerts(detections);
+      final results = YOLODetectionResults.fromMap(resultMap);
+      inferenceMs = results.processingTimeMs.round() > 0
+          ? results.processingTimeMs.round()
+          : predictWatch.elapsedMilliseconds;
+      detections = fuseRadarDistance(
+        mapYoloResultsToDetections(
+          results.detections,
+          imageSize.width,
+          imageSize.height,
+          _estimateDistance,
+        ),
+        _device!.latestData,
+      );
+      _appendAlerts(detections);
+    }
+
     _latestFrameBytes = bytes;
     _frameWidth = imageSize.width;
     _frameHeight = imageSize.height;
     _frame = DetectionFrame(
       detections: detections,
-      inferenceMs: results.processingTimeMs.round() > 0
-          ? results.processingTimeMs.round()
-          : predictWatch.elapsedMilliseconds,
+      inferenceMs: inferenceMs,
       captureMs: captureWatch.elapsedMilliseconds,
     );
     notifyListeners();
