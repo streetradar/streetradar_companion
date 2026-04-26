@@ -26,6 +26,19 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>StreetRadar uses camera access for on-device vision features.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>StreetRadar connects to the StreetRadar board on the local Wi-Fi network to receive camera frames and radar telemetry.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>StreetRadar uses location permission only when iOS requires it for Wi-Fi network access.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

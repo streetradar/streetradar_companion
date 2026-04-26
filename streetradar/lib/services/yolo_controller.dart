@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -99,14 +100,22 @@ AlertEvent? alertForDetection(Detection detection, DateTime now) {
 
 int? _classIdForResult(YOLOResult result) {
   final className = result.className.trim().toLowerCase();
-  final classId = cocoClasses.indexOf(className);
+  final numericClassId = int.tryParse(className);
+  if (numericClassId != null &&
+      numericClassId >= 0 &&
+      numericClassId < yoloClasses.length &&
+      YoloConfig.relevantClasses.contains(numericClassId)) {
+    return numericClassId;
+  }
+
+  final classId = yoloClasses.indexOf(className);
   if (classId >= 0 && YoloConfig.relevantClasses.contains(classId)) {
     return classId;
   }
 
   final idx = result.classIndex;
   if (idx >= 0 &&
-      idx < cocoClasses.length &&
+      idx < yoloClasses.length &&
       YoloConfig.relevantClasses.contains(idx)) {
     return idx;
   }
@@ -153,12 +162,9 @@ double? _nearestRadarDistanceM(RadarData? radar) {
   int classId,
 ) {
   switch (classId) {
-    case 0:
+    case 5: // person
       return (criticalM: 2.0, warningM: 3.5, infoM: 5.0);
-    case 1:
-      return (criticalM: 2.5, warningM: 4.0, infoM: 6.0);
-    case 5:
-    case 7:
+    case 2: // bus
       return (criticalM: 4.5, warningM: 7.0, infoM: 10.0);
     default:
       return (criticalM: 3.5, warningM: 5.5, infoM: 8.0);
@@ -166,7 +172,10 @@ double? _nearestRadarDistanceM(RadarData? radar) {
 }
 
 class YoloController extends ChangeNotifier {
-  static const String _modelAssetPath = 'assets/yolo/model16.tflite';
+  static const String _androidModelAssetPath = 'assets/yolo/model16.tflite';
+  static const String _iosModelAssetPath = 'assets/yolo/best.mlpackage';
+  static const Duration _captureInterval = Duration(milliseconds: 40);
+  static const Duration _inferenceIdleDelay = Duration(milliseconds: 20);
 
   DetectionFrame _frame = DetectionFrame.empty;
   DetectionFrame get frame => _frame;
@@ -188,13 +197,18 @@ class YoloController extends ChangeNotifier {
 
   YOLO? _yolo;
   Esp32Service? _device;
-  bool _loopRunning = false;
+  bool _captureLoopRunning = false;
+  bool _inferenceLoopRunning = false;
   bool _shouldRun = false;
   bool _disposed = false;
 
   Uint8List? _latestFrameBytes;
   int _frameWidth = 0;
   int _frameHeight = 0;
+  int _frameSequence = 0;
+  int _lastInferredSequence = 0;
+  int _lastCaptureMs = 0;
+  int _lastInferenceMs = 0;
   final Map<int, DateTime> _lastAlertAtByClass = {};
 
   Uint8List? get latestFrameBytes => _latestFrameBytes;
@@ -231,35 +245,30 @@ class YoloController extends ChangeNotifier {
   }
 
   Future<void> _loadModel() async {
-    final modelFile = await _prepareModelFile();
+    final modelPath = Platform.isIOS
+        ? _iosModelAssetPath
+        : (await _prepareModelFile()).path;
     final yolo = YOLO(
-      modelPath: modelFile.path,
+      modelPath: modelPath,
       task: YOLOTask.detect,
-      useGpu: false,
+      useGpu: Platform.isIOS,
     );
     final loaded = await yolo.loadModel();
     if (!loaded) {
-      throw StateError('Ultralytics model failed to load: ${modelFile.path}');
+      throw StateError('Ultralytics model failed to load: $modelPath');
     }
     _yolo = yolo;
   }
 
   Future<File> _prepareModelFile() async {
-    final data = await rootBundle.load(_modelAssetPath);
+    final data = await rootBundle.load(_androidModelAssetPath);
     final bytes = data.buffer.asUint8List(
       data.offsetInBytes,
       data.lengthInBytes,
     );
     final dir = await getTemporaryDirectory();
     final file = File('${dir.path}/streetradar_model16.tflite');
-    if (!await file.exists()) {
-      await file.writeAsBytes(bytes, flush: true);
-    } else {
-      final length = await file.length();
-      if (length != bytes.length) {
-        await file.writeAsBytes(bytes, flush: true);
-      }
-    }
+    await file.writeAsBytes(bytes, flush: true);
     return file;
   }
 
@@ -277,18 +286,12 @@ class YoloController extends ChangeNotifier {
 
   void _startLoop() {
     _shouldRun = true;
-    if (_loopRunning) {
-      if (!_isRunning) {
-        _isRunning = true;
-        notifyListeners();
-      }
-      return;
+    if (!_isRunning) {
+      _isRunning = true;
+      notifyListeners();
     }
-
-    _loopRunning = true;
-    _isRunning = true;
-    notifyListeners();
-    _frameLoop();
+    _startCaptureLoop();
+    _startInferenceLoop();
   }
 
   void _stopLoop({bool clearFrame = false}) {
@@ -299,21 +302,39 @@ class YoloController extends ChangeNotifier {
       _latestFrameBytes = null;
       _frameWidth = 0;
       _frameHeight = 0;
+      _frameSequence = 0;
+      _lastInferredSequence = 0;
+      _lastCaptureMs = 0;
+      _lastInferenceMs = 0;
     }
     notifyListeners();
   }
 
-  // Set to true to re-enable YOLO inference.
-  static const bool _inferenceEnabled = false;
+  static const bool _inferenceEnabled = true;
 
-  Future<void> _frameLoop() async {
-    while (!_disposed &&
-        _shouldRun &&
-        _yolo != null &&
-        _device != null &&
-        _device!.isConnected) {
+  void _startCaptureLoop() {
+    if (_captureLoopRunning) {
+      return;
+    }
+    _captureLoopRunning = true;
+    unawaited(_captureLoop());
+  }
+
+  void _startInferenceLoop() {
+    if (_inferenceLoopRunning || !_inferenceEnabled) {
+      return;
+    }
+    _inferenceLoopRunning = true;
+    unawaited(_inferenceLoop());
+  }
+
+  bool get _canRunPipeline =>
+      !_disposed && _shouldRun && _device != null && _device!.isConnected;
+
+  Future<void> _captureLoop() async {
+    while (_canRunPipeline) {
       try {
-        await _processRemoteFrame();
+        await _captureRemoteFrame();
         _error = null;
       } catch (e) {
         _error = 'Vision pipeline error: $e';
@@ -321,60 +342,112 @@ class YoloController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 600));
       }
 
-      if (_inferenceEnabled) {
-        await Future<void>.delayed(const Duration(milliseconds: 250));
+      await Future<void>.delayed(_captureInterval);
+    }
+
+    _captureLoopRunning = false;
+    _updateRunningStateAfterLoopExit();
+  }
+
+  Future<void> _inferenceLoop() async {
+    while (_canRunPipeline) {
+      if (_yolo == null || _latestFrameBytes == null) {
+        await Future<void>.delayed(_inferenceIdleDelay);
+        continue;
+      }
+
+      final sequence = _frameSequence;
+      if (sequence == _lastInferredSequence) {
+        await Future<void>.delayed(_inferenceIdleDelay);
+        continue;
+      }
+
+      final bytes = _latestFrameBytes!;
+      final imageWidth = _frameWidth;
+      final imageHeight = _frameHeight;
+
+      try {
+        await _runInference(bytes, imageWidth, imageHeight, sequence);
+        _error = null;
+      } catch (e) {
+        _error = 'Vision pipeline error: $e';
+        notifyListeners();
+        await Future<void>.delayed(const Duration(milliseconds: 600));
       }
     }
 
-    _loopRunning = false;
+    _inferenceLoopRunning = false;
+    _updateRunningStateAfterLoopExit();
+  }
+
+  void _updateRunningStateAfterLoopExit() {
     if (!_disposed) {
-      _isRunning = false;
+      _isRunning = _captureLoopRunning || _inferenceLoopRunning;
       notifyListeners();
     }
   }
 
-  Future<void> _processRemoteFrame() async {
+  Future<void> _captureRemoteFrame() async {
     final captureWatch = Stopwatch()..start();
     final bytes = await _device!.fetchCapture();
     captureWatch.stop();
 
     final imageSize = await _decodeJpegSize(bytes);
 
-    int inferenceMs = 0;
-    List<Detection> detections = [];
-
-    if (_inferenceEnabled) {
-      final predictWatch = Stopwatch()..start();
-      final resultMap = await _yolo!.predict(
-        bytes,
-        confidenceThreshold: YoloConfig.confThreshold,
-        iouThreshold: YoloConfig.iouThreshold,
-      );
-      predictWatch.stop();
-
-      final results = YOLODetectionResults.fromMap(resultMap);
-      inferenceMs = results.processingTimeMs.round() > 0
-          ? results.processingTimeMs.round()
-          : predictWatch.elapsedMilliseconds;
-      detections = fuseRadarDistance(
-        mapYoloResultsToDetections(
-          results.detections,
-          imageSize.width,
-          imageSize.height,
-          _estimateDistance,
-        ),
-        _device!.latestData,
-      );
-      _appendAlerts(detections);
-    }
-
     _latestFrameBytes = bytes;
     _frameWidth = imageSize.width;
     _frameHeight = imageSize.height;
+    _frameSequence++;
+    _lastCaptureMs = captureWatch.elapsedMilliseconds;
+    _frame = DetectionFrame(
+      detections: _frame.detections,
+      inferenceMs: _lastInferenceMs,
+      captureMs: _lastCaptureMs,
+      imageWidth: _frame.imageWidth,
+      imageHeight: _frame.imageHeight,
+    );
+    notifyListeners();
+  }
+
+  Future<void> _runInference(
+    Uint8List bytes,
+    int imageWidth,
+    int imageHeight,
+    int sequence,
+  ) async {
+    if (imageWidth <= 0 || imageHeight <= 0 || _yolo == null) {
+      return;
+    }
+
+    final predictWatch = Stopwatch()..start();
+    final resultMap = await _yolo!.predict(
+      bytes,
+      confidenceThreshold: YoloConfig.confThreshold,
+      iouThreshold: YoloConfig.iouThreshold,
+    );
+    predictWatch.stop();
+
+    final results = YOLODetectionResults.fromMap(resultMap);
+    _lastInferenceMs = results.processingTimeMs.round() > 0
+        ? results.processingTimeMs.round()
+        : predictWatch.elapsedMilliseconds;
+    final detections = fuseRadarDistance(
+      mapYoloResultsToDetections(
+        results.detections,
+        imageWidth,
+        imageHeight,
+        _estimateDistance,
+      ),
+      _device!.latestData,
+    );
+    _appendAlerts(detections);
+    _lastInferredSequence = sequence;
     _frame = DetectionFrame(
       detections: detections,
-      inferenceMs: inferenceMs,
-      captureMs: captureWatch.elapsedMilliseconds,
+      inferenceMs: _lastInferenceMs,
+      captureMs: _lastCaptureMs,
+      imageWidth: imageWidth,
+      imageHeight: imageHeight,
     );
     notifyListeners();
   }

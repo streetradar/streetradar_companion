@@ -6,18 +6,16 @@ class YoloConfig {
   static const int inputSize = 640;
   static const double confThreshold = 0.25;
   static const double iouThreshold = 0.45;
-  // YOLOv8n output: [1, 84, 8400]  (4 coords + 80 class scores)
-  static const int numClasses = 80;
-  static const int numDetections = 8400;
+  static const int numClasses = 6;
 
-  /// COCO classes relevant to cyclist proximity safety.
+  /// Custom classes from assets/yolo/data.yaml.
   static const Set<int> relevantClasses = {
-    0, // person
-    1, // bicycle
-    2, // car
-    3, // motorcycle
-    5, // bus
-    7, // truck
+    0, // 0
+    1, // 1
+    2, // bus
+    3, // head
+    4, // helmet
+    5, // person
   };
 }
 
@@ -39,7 +37,7 @@ class Detection {
     this.radarDistanceM,
   });
 
-  String get label => cocoClasses[classId];
+  String get label => yoloClasses[classId];
 
   /// Normalised box height (0..1) used for distance estimation.
   double get bboxHeightNorm => bbox.height;
@@ -69,17 +67,23 @@ class DetectionFrame {
   final List<Detection> detections;
   final int inferenceMs;
   final int captureMs;
+  final int imageWidth;
+  final int imageHeight;
 
   const DetectionFrame({
     required this.detections,
     required this.inferenceMs,
     required this.captureMs,
+    required this.imageWidth,
+    required this.imageHeight,
   });
 
   static const DetectionFrame empty = DetectionFrame(
     detections: [],
     inferenceMs: 0,
     captureMs: 0,
+    imageWidth: 0,
+    imageHeight: 0,
   );
 }
 
@@ -98,93 +102,12 @@ class CalibrationEntry {
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
-  String get className => cocoClasses[classId];
+  String get className => yoloClasses[classId];
 }
 
-// ── COCO class names ──────────────────────────────────────────────────────────
+// ── YOLO class names ──────────────────────────────────────────────────────────
 
-const List<String> cocoClasses = [
-  'person',
-  'bicycle',
-  'car',
-  'motorcycle',
-  'airplane',
-  'bus',
-  'train',
-  'truck',
-  'boat',
-  'traffic light',
-  'fire hydrant',
-  'stop sign',
-  'parking meter',
-  'bench',
-  'bird',
-  'cat',
-  'dog',
-  'horse',
-  'sheep',
-  'cow',
-  'elephant',
-  'bear',
-  'zebra',
-  'giraffe',
-  'backpack',
-  'umbrella',
-  'handbag',
-  'tie',
-  'suitcase',
-  'frisbee',
-  'skis',
-  'snowboard',
-  'sports ball',
-  'kite',
-  'baseball bat',
-  'baseball glove',
-  'skateboard',
-  'surfboard',
-  'tennis racket',
-  'bottle',
-  'wine glass',
-  'cup',
-  'fork',
-  'knife',
-  'spoon',
-  'bowl',
-  'banana',
-  'apple',
-  'sandwich',
-  'orange',
-  'broccoli',
-  'carrot',
-  'hot dog',
-  'pizza',
-  'donut',
-  'cake',
-  'chair',
-  'couch',
-  'potted plant',
-  'bed',
-  'dining table',
-  'toilet',
-  'tv',
-  'laptop',
-  'mouse',
-  'remote',
-  'keyboard',
-  'cell phone',
-  'microwave',
-  'oven',
-  'toaster',
-  'sink',
-  'refrigerator',
-  'book',
-  'clock',
-  'vase',
-  'scissors',
-  'teddy bear',
-  'hair drier',
-  'toothbrush',
-];
+const List<String> yoloClasses = ['0', '1', 'bus', 'head', 'helmet', 'person'];
 
 // ── Class colours ─────────────────────────────────────────────────────────────
 

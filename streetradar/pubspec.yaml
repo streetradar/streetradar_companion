@@ -17,9 +17,9 @@ dependencies:
   # Simple state management
   provider: ^6.1.2
   # Runtime permission requests (location required for Wi-Fi scanning on Android)
-  permission_handler: ^11.3.1
+  permission_handler: ^12.0.1
   path_provider: ^2.1.5
-  ultralytics_yolo: ^0.2.0
+  ultralytics_yolo: ^0.3.0
 
 dev_dependencies:
   flutter_test:
@@ -30,3 +30,4 @@ flutter:
   uses-material-design: true
   assets:
     - assets/yolo/model16.tflite
+    - assets/yolo/best.mlpackage/

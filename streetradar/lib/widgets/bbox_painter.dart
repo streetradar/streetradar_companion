@@ -4,23 +4,30 @@ import '../models/detection_models.dart';
 
 class BboxPainter extends CustomPainter {
   final List<Detection> detections;
+  final Size imageSize;
+  final BoxFit fit;
   final int? highlightIndex; // tapped detection index
 
-  BboxPainter({required this.detections, this.highlightIndex});
+  BboxPainter({
+    required this.detections,
+    required this.imageSize,
+    this.fit = BoxFit.contain,
+    this.highlightIndex,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
+    final imageRect = fittedImageRect(
+      imageSize: imageSize,
+      outputSize: size,
+      fit: fit,
+    );
     for (int i = 0; i < detections.length; i++) {
       final det = detections[i];
       final color = colorForClass(det.classId);
       final isHighlighted = i == highlightIndex;
 
-      final rect = Rect.fromLTRB(
-        det.bbox.left * size.width,
-        det.bbox.top * size.height,
-        det.bbox.right * size.width,
-        det.bbox.bottom * size.height,
-      );
+      final rect = detectionPaintRect(det.bbox, imageRect);
 
       // Box stroke
       canvas.drawRect(
@@ -70,5 +77,37 @@ class BboxPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(BboxPainter old) =>
-      old.detections != detections || old.highlightIndex != highlightIndex;
+      old.detections != detections ||
+      old.imageSize != imageSize ||
+      old.fit != fit ||
+      old.highlightIndex != highlightIndex;
+}
+
+Rect fittedImageRect({
+  required Size imageSize,
+  required Size outputSize,
+  required BoxFit fit,
+}) {
+  if (imageSize.width <= 0 ||
+      imageSize.height <= 0 ||
+      outputSize.width <= 0 ||
+      outputSize.height <= 0) {
+    return Offset.zero & outputSize;
+  }
+
+  final fitted = applyBoxFit(fit, imageSize, outputSize);
+  final destination = Alignment.center.inscribe(
+    fitted.destination,
+    Offset.zero & outputSize,
+  );
+  return destination;
+}
+
+Rect detectionPaintRect(Rect normalizedBox, Rect imageRect) {
+  return Rect.fromLTRB(
+    imageRect.left + normalizedBox.left * imageRect.width,
+    imageRect.top + normalizedBox.top * imageRect.height,
+    imageRect.left + normalizedBox.right * imageRect.width,
+    imageRect.top + normalizedBox.bottom * imageRect.height,
+  );
 }
