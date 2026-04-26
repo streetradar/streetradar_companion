@@ -80,6 +80,9 @@ class _DetectionScreenState extends State<DetectionScreen>
                     ),
                     _BboxOverlay(
                       detections: ctrl.frame.detections,
+                      imageWidth: ctrl.frame.imageWidth,
+                      imageHeight: ctrl.frame.imageHeight,
+                      fit: BoxFit.cover,
                       highlightIndex: _tappedIndex,
                       onTap: (i, det) {
                         setState(() => _tappedIndex = i);
@@ -146,11 +149,17 @@ class _DetectionScreenState extends State<DetectionScreen>
 
 class _BboxOverlay extends StatelessWidget {
   final List<Detection> detections;
+  final int imageWidth;
+  final int imageHeight;
+  final BoxFit fit;
   final int? highlightIndex;
   final void Function(int index, Detection det) onTap;
 
   const _BboxOverlay({
     required this.detections,
+    required this.imageWidth,
+    required this.imageHeight,
+    required this.fit,
     required this.highlightIndex,
     required this.onTap,
   });
@@ -162,6 +171,8 @@ class _BboxOverlay extends StatelessWidget {
       child: CustomPaint(
         painter: BboxPainter(
           detections: detections,
+          imageSize: Size(imageWidth.toDouble(), imageHeight.toDouble()),
+          fit: fit,
           highlightIndex: highlightIndex,
         ),
         child: const SizedBox.expand(),
@@ -176,15 +187,14 @@ class _BboxOverlay extends StatelessWidget {
     }
 
     final size = box.size;
+    final imageRect = fittedImageRect(
+      imageSize: Size(imageWidth.toDouble(), imageHeight.toDouble()),
+      outputSize: size,
+      fit: fit,
+    );
     final pt = details.localPosition;
     for (int i = 0; i < detections.length; i++) {
-      final b = detections[i].bbox;
-      final rect = Rect.fromLTRB(
-        b.left * size.width,
-        b.top * size.height,
-        b.right * size.width,
-        b.bottom * size.height,
-      );
+      final rect = detectionPaintRect(detections[i].bbox, imageRect);
       if (rect.contains(pt)) {
         onTap(i, detections[i]);
         return;

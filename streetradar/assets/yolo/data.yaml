@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 6
+names: ['0', '1', 'bus', 'head', 'helmet', 'person']
+
+roboflow:
+  workspace: ares12
+  project: distance-estimation-tetxz
+  version: 2
+  license: MIT
+  url: https://universe.roboflow.com/ares12/distance-estimation-tetxz/dataset/2
