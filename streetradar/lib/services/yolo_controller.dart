@@ -249,7 +249,7 @@ class YoloController extends ChangeNotifier {
         ? _iosModelAssetPath
         : (await _prepareModelFile()).path;
     final yolo = YOLO(
-      modelPath: modelPath,
+      modelPath: 'model16',
       task: YOLOTask.detect,
       useGpu: Platform.isIOS,
     );
