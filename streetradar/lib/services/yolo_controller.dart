@@ -387,25 +387,30 @@ class YoloController extends ChangeNotifier {
     }
   }
 
-  Future<void> _captureRemoteFrame() async {
+Future<void> _captureRemoteFrame() async {
     final captureWatch = Stopwatch()..start();
     final bytes = await _device!.fetchCapture();
     captureWatch.stop();
 
-    final imageSize = await _decodeJpegSize(bytes);
+    // ONLY DECODE ONCE: If we already have the width/height, skip decoding!
+    if (_frameWidth == 0 || _frameHeight == 0) {
+      final imageSize = await _decodeJpegSize(bytes);
+      _frameWidth = imageSize.width;
+      _frameHeight = imageSize.height;
+    }
 
     _latestFrameBytes = bytes;
-    _frameWidth = imageSize.width;
-    _frameHeight = imageSize.height;
     _frameSequence++;
     _lastCaptureMs = captureWatch.elapsedMilliseconds;
+    
     _frame = DetectionFrame(
       detections: _frame.detections,
       inferenceMs: _lastInferenceMs,
       captureMs: _lastCaptureMs,
-      imageWidth: _frame.imageWidth,
-      imageHeight: _frame.imageHeight,
+      imageWidth: _frameWidth,
+      imageHeight: _frameHeight,
     );
+    
     notifyListeners();
   }
 
