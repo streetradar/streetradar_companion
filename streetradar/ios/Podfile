@@ -29,12 +29,6 @@ flutter_ios_podfile_setup
 
 target 'Runner' do
   use_frameworks!
-  use_modular_headers!
-
-  # Pre-define permission_handler_apple with location subspec so the
-  # Flutter podhelper skips the default (subspec-less) version.
-  pod 'permission_handler_apple/LocationWhenInUse',
-    :path => File.join(__dir__, '.symlinks', 'plugins', 'permission_handler_apple', 'ios')
 
   flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do
