@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:permission_handler/permission_handler.dart';
 
 import '../models/radar_data.dart';
 import '../services/esp32_service.dart';
@@ -89,26 +88,12 @@ class _ConnectButton extends StatelessWidget {
     }
     if (svc.connState != DeviceConnectionState.disconnected) return;
 
-    final status = await Permission.locationWhenInUse.request();
-    if (!status.isGranted) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Location permission is required to scan and connect to Wi-Fi networks.',
-            ),
-          ),
-        );
-      }
-      return;
-    }
     await svc.connect();
   }
 
   @override
   Widget build(BuildContext context) {
     final connecting =
-        svc.connState == DeviceConnectionState.connectingWifi ||
         svc.connState == DeviceConnectionState.connectingWs;
 
     return GestureDetector(
@@ -298,8 +283,7 @@ class _DeviceStatusCard extends StatelessWidget {
     final connected = svc.isConnected;
     final stateLabel = switch (svc.connState) {
       DeviceConnectionState.disconnected => 'Disconnected',
-      DeviceConnectionState.connectingWifi => 'Connecting to Wi-Fi…',
-      DeviceConnectionState.connectingWs => 'Opening WebSocket…',
+      DeviceConnectionState.connectingWs => 'Connecting…',
       DeviceConnectionState.connected => 'Connected',
     };
 

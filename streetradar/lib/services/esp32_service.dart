@@ -5,13 +5,11 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
-import 'package:wifi_iot/wifi_iot.dart';
 
 import '../models/radar_data.dart';
 
 enum DeviceConnectionState {
   disconnected,
-  connectingWifi,
   connectingWs,
   connected,
 }
@@ -55,51 +53,22 @@ class Esp32Service extends ChangeNotifier {
     _reconnectTimer = null;
     _reconnectAttempts = 0;
     _setError(null);
-    _setState(DeviceConnectionState.connectingWifi);
 
-    try {
-      await WiFiForIoTPlugin.forceWifiUsage(false);
-    } catch (_) {}
-    try {
-      await WiFiForIoTPlugin.disconnect();
-    } catch (_) {}
-
-    await Future<void>.delayed(const Duration(milliseconds: 500));
-
-    bool ok = false;
-    try {
-      ok = await WiFiForIoTPlugin.connect(
-        ssid,
-        password: '',
-        security: NetworkSecurity.NONE,
-        withInternet: false,
-      );
-    } catch (e) {
-      _setError('Wi-Fi error: $e');
-    }
-
-    if (!ok) {
-      _setState(DeviceConnectionState.disconnected);
-      _setError(
-        'Could not connect to $ssid. Make sure the device is powered on.',
-      );
-      return;
-    }
-
-    try {
-      await WiFiForIoTPlugin.forceWifiUsage(true);
-    } catch (_) {}
-
-    await Future<void>.delayed(const Duration(seconds: 3));
+    // Try to open WebSocket directly.  The user must already be connected
+    // to the StreetRadar_AP Wi-Fi network (manually or via system settings).
     _setState(DeviceConnectionState.connectingWs);
 
     try {
       _channel = WebSocketChannel.connect(_wsUri);
       await _channel!.ready;
     } catch (e) {
-      _setError('WebSocket error: $e');
       _cleanupWs();
       _setState(DeviceConnectionState.disconnected);
+      _setError(
+        'Could not connect to $ssid. '
+        'Make sure your phone is connected to the "$ssid" Wi-Fi network '
+        'and the device is powered on.',
+      );
       return;
     }
 
@@ -121,13 +90,6 @@ class Esp32Service extends ChangeNotifier {
     _cleanupWs();
     _deviceHealth = null;
     _setState(DeviceConnectionState.disconnected);
-
-    try {
-      await WiFiForIoTPlugin.forceWifiUsage(false);
-    } catch (_) {}
-    try {
-      await WiFiForIoTPlugin.disconnect();
-    } catch (_) {}
   }
 
   void setSensitivity(int level) {
@@ -216,9 +178,6 @@ class Esp32Service extends ChangeNotifier {
       _setError(
         'Connection lost after $_maxReconnectAttempts attempts. Tap Connect to retry.',
       );
-      unawaited(
-        WiFiForIoTPlugin.forceWifiUsage(false).catchError((_) => false),
-      );
     }
   }
 
@@ -227,10 +186,6 @@ class Esp32Service extends ChangeNotifier {
     if (_connState == DeviceConnectionState.disconnected) {
       return;
     }
-
-    try {
-      await WiFiForIoTPlugin.forceWifiUsage(true);
-    } catch (_) {}
 
     try {
       _channel = WebSocketChannel.connect(_wsUri);
