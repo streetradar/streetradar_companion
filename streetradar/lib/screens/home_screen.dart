@@ -89,20 +89,19 @@ class _ConnectButton extends StatelessWidget {
     }
     if (svc.connState != DeviceConnectionState.disconnected) return;
 
-    // // Request location permission required for Wi-Fi scanning on Android.
-    // final status = await Permission.locationWhenInUse.request();
-    // if (!status.isGranted) {
-    //   if (context.mounted) {
-    //     ScaffoldMessenger.of(context).showSnackBar(
-    //       const SnackBar(
-    //         content: Text(
-    //           'Location permission is required to scan for Wi-Fi networks.',
-    //         ),
-    //       ),
-    //     );
-    //   }
-    //   return;
-    // }
+    final status = await Permission.locationWhenInUse.request();
+    if (!status.isGranted) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Location permission is required to scan and connect to Wi-Fi networks.',
+            ),
+          ),
+        );
+      }
+      return;
+    }
     await svc.connect();
   }
 
