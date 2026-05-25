@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import 'package:ultralytics_yolo/ultralytics_yolo.dart';
 
 import '../models/detection_models.dart';
 import '../models/radar_data.dart';
+import 'depth_service.dart';
 import 'esp32_service.dart';
 
 List<Detection> mapYoloResultsToDetections(
@@ -180,6 +182,9 @@ class YoloController extends ChangeNotifier {
   DetectionFrame _frame = DetectionFrame.empty;
   DetectionFrame get frame => _frame;
 
+  Float64List? _latestDepthMap;
+  Float64List? get latestDepthMap => _latestDepthMap;
+
   final List<CalibrationEntry> _calibrations = [];
   List<CalibrationEntry> get calibrations => List.unmodifiable(_calibrations);
 
@@ -196,6 +201,8 @@ class YoloController extends ChangeNotifier {
   String? get error => _error;
 
   YOLO? _yolo;
+  DepthService? _depth;
+  bool _depthEnabled = false;
   Esp32Service? _device;
   bool _captureLoopRunning = false;
   bool _inferenceLoopRunning = false;
@@ -234,6 +241,7 @@ class YoloController extends ChangeNotifier {
 
     try {
       await _loadModel();
+      await _initDepth();
       _isInitialized = true;
       _error = null;
     } catch (e) {
@@ -242,6 +250,18 @@ class YoloController extends ChangeNotifier {
 
     notifyListeners();
     _handleDeviceChange();
+  }
+
+  Future<void> _initDepth() async {
+    try {
+      _depth = DepthService();
+      await _depth!.loadModel();
+      _depthEnabled = true;
+      debugPrint('Depth model loaded');
+    } catch (e) {
+      _depthEnabled = false;
+      debugPrint('Depth model failed to load: $e (continuing without depth)');
+    }
   }
 
   Future<void> _loadModel() async {
@@ -425,26 +445,42 @@ Future<void> _captureRemoteFrame() async {
     }
 
     final predictWatch = Stopwatch()..start();
-    final resultMap = await _yolo!.predict(
-      bytes,
-      confidenceThreshold: YoloConfig.confThreshold,
-      iouThreshold: YoloConfig.iouThreshold,
-    );
-    predictWatch.stop();
 
-    final results = YOLODetectionResults.fromMap(resultMap);
-    _lastInferenceMs = results.processingTimeMs.round() > 0
-        ? results.processingTimeMs.round()
-        : predictWatch.elapsedMilliseconds;
-    final detections = fuseRadarDistance(
-      mapYoloResultsToDetections(
-        results.detections,
-        imageWidth,
-        imageHeight,
-        _estimateDistance,
-      ),
-      _device!.latestData,
-    );
+    // DEBUG: YOLO disabled — only running depth
+    final depthFuture = _depthEnabled && _depth != null
+        ? _depth!.predict(bytes)
+        : Future<Float64List>.value(Float64List(0));
+
+    predictWatch.stop();
+    final depthMap = await depthFuture;
+    debugPrint('Depth done: len=${depthMap.length} min=${depthMap.isEmpty ? 0 : depthMap.reduce((a,b)=>a<b?a:b)} max=${depthMap.isEmpty ? 0 : depthMap.reduce((a,b)=>a>b?a:b)}');
+
+    _lastInferenceMs = predictWatch.elapsedMilliseconds;
+
+    var detections = <Detection>[];
+
+    // Override modelDistanceM with depth-based distances when available
+    if (depthMap.length == 108 * 192) {
+      final frameMin = depthMap.reduce(
+        (a, b) => a < b ? a : b,
+      );
+      final frameMax = depthMap.reduce(
+        (a, b) => a > b ? a : b,
+      );
+      detections = [
+        for (final det in detections)
+          det.copyWith(
+            modelDistanceM: DepthService.normalizeToMetric(
+              DepthService.depthAtBboxCenter(depthMap, det.bbox),
+              frameMin,
+              frameMax,
+            ),
+          ),
+      ];
+    }
+
+    _latestDepthMap = depthMap.length == 108 * 192 ? depthMap : null;
+    detections = fuseRadarDistance(detections, _device!.latestData);
     _appendAlerts(detections);
     _lastInferredSequence = sequence;
     _frame = DetectionFrame(
@@ -523,6 +559,8 @@ Future<void> _captureRemoteFrame() async {
     _shouldRun = false;
     _device?.removeListener(_handleDeviceChange);
     _yolo?.dispose();
+    _depth?.dispose();
+    _depth = null;
     super.dispose();
   }
 }

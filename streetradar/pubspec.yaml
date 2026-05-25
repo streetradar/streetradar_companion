@@ -16,6 +16,7 @@ dependencies:
   provider: ^6.1.2
   path_provider: ^2.1.5
   ultralytics_yolo: ^0.3.0
+  flutter_onnxruntime: ^1.7.1
 
 dev_dependencies:
   flutter_test:
@@ -26,4 +27,4 @@ flutter:
   uses-material-design: true
   assets:
     - assets/yolo/model16.tflite
-    - assets/yolo/best.mlpackage/
+    - assets/depth/depth_student_mobilenetv2.onnx
