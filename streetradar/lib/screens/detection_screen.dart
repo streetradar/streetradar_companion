@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../models/detection_models.dart';
+import '../models/radar_data.dart';
 import '../services/esp32_service.dart';
 import '../services/yolo_controller.dart';
 import '../widgets/bbox_painter.dart';
-import '../widgets/depth_heatmap_painter.dart';
 import 'calibration_screen.dart';
 
 class DetectionScreen extends StatefulWidget {
@@ -36,7 +36,7 @@ class _DetectionScreenState extends State<DetectionScreen>
     final device = context.watch<Esp32Service>();
 
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: const Color(0xFF0D1117),
       body: Consumer<YoloController>(
         builder: (ctx, ctrl, _) {
           if (!device.isConnected) {
@@ -67,51 +67,50 @@ class _DetectionScreenState extends State<DetectionScreen>
           }
 
           return SafeArea(
-            child: Center(
-              child: AspectRatio(
-                aspectRatio: ctrl.frameAspectRatio,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Image.memory(
-                      ctrl.latestFrameBytes!,
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      filterQuality: FilterQuality.low,
-                    ),
-                    if (ctrl.latestDepthMap != null)
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          child: DepthView(
-                            depthMap: ctrl.latestDepthMap,
-                          ),
-                        ),
+            child: Column(
+              children: [
+                // Camera feed
+                AspectRatio(
+                  aspectRatio: ctrl.frameAspectRatio,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Image.memory(
+                        ctrl.latestFrameBytes!,
+                        fit: BoxFit.cover,
+                        gaplessPlayback: true,
+                        filterQuality: FilterQuality.low,
                       ),
-                    _BboxOverlay(
-                      detections: ctrl.frame.detections,
-                      imageWidth: ctrl.frame.imageWidth,
-                      imageHeight: ctrl.frame.imageHeight,
-                      fit: BoxFit.cover,
-                      highlightIndex: _tappedIndex,
-                      onTap: (i, det) {
-                        setState(() => _tappedIndex = i);
-                        _showCalibrationSheet(ctx, ctrl, det);
-                      },
-                    ),
-                    _HudBar(
-                      captureMs: ctrl.frame.captureMs,
-                      inferenceMs: ctrl.frame.inferenceMs,
-                      count: ctrl.frame.detections.length,
-                      radarBackedCount: ctrl.frame.detections
-                          .where((d) => d.isRadarBacked)
-                          .length,
-                    ),
-                    _CalibrationButton(
-                      onTap: () => _openCalibrationScreen(ctx),
-                    ),
-                  ],
+                      _BboxOverlay(
+                        detections: ctrl.frame.detections,
+                        imageWidth: ctrl.frame.imageWidth,
+                        imageHeight: ctrl.frame.imageHeight,
+                        fit: BoxFit.cover,
+                        highlightIndex: _tappedIndex,
+                        onTap: (i, det) {
+                          setState(() => _tappedIndex = i);
+                          _showCalibrationSheet(ctx, ctrl, det);
+                        },
+                      ),
+                      _HudBar(
+                        captureMs: ctrl.frame.captureMs,
+                        inferenceMs: ctrl.frame.inferenceMs,
+                        count: ctrl.frame.detections.length,
+                        radarBackedCount: ctrl.frame.detections
+                            .where((d) => d.isRadarBacked)
+                            .length,
+                      ),
+                      _CalibrationButton(
+                        onTap: () => _openCalibrationScreen(ctx),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
+                // Live radar range profile
+                Expanded(
+                  child: _RangeProfilePanel(data: device.latestData),
+                ),
+              ],
             ),
           );
         },
@@ -368,6 +367,115 @@ class _CalibrationSheetState extends State<_CalibrationSheet> {
       ),
     );
   }
+}
+
+// ---- Scrolling range spectrogram -------------------------------------------
+// Y axis = distance gate (near at bottom, far at top).
+// X axis = time, scrolling left. Each column is one radar frame.
+// Colour = moving energy (thermal: black → blue → cyan → yellow → red).
+// ---- Live range profile panel ----------------------------------------------
+// One horizontal bar per gate. Bar width = energy (0–100%).
+// Gate 0 (nearest) at the top, last gate at the bottom.
+// Red = moving energy, blue = static energy, drawn side by side.
+class _RangeProfilePanel extends StatelessWidget {
+  final RadarData? data;
+  const _RangeProfilePanel({required this.data});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: const Color(0xFF0A0F1E),
+      padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+      child: data == null
+          ? Center(
+              child: Text(
+                'No radar data',
+                style: TextStyle(color: Colors.blueGrey.shade600, fontSize: 12),
+              ),
+            )
+          : CustomPaint(
+              painter: _RangeProfilePainter(data: data!),
+              child: const SizedBox.expand(),
+            ),
+    );
+  }
+}
+
+class _RangeProfilePainter extends CustomPainter {
+  final RadarData data;
+  const _RangeProfilePainter({required this.data});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const labelW = 36.0;
+    const barGap = 1.0;
+    final gates = data.gateCount;
+    final rowH = size.height / gates;
+    final halfH = (rowH - barGap) / 2;
+    final maxBarW = size.width - labelW;
+
+    final labelStyle = TextStyle(color: Colors.blueGrey.shade500, fontSize: 9);
+
+    for (int g = 0; g < gates; g++) {
+      final movE = data.movingGates[g].clamp(0, 100);
+      final staE = data.staticGates[g].clamp(0, 100);
+      final distM = (g + 1) * data.gateWidthM;
+      final y = g * rowH;
+
+      // Distance label
+      final tp = TextPainter(
+        text: TextSpan(text: '${distM.toStringAsFixed(1)}m', style: labelStyle),
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: labelW - 2);
+      tp.paint(canvas, Offset(0, y + rowH / 2 - tp.height / 2));
+
+      // Moving bar (top half of row)
+      final movW = movE / 100.0 * maxBarW;
+      if (movW > 0) {
+        final intensity = 0.3 + 0.7 * (movE / 100.0);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(labelW, y, movW, halfH),
+            const Radius.circular(2),
+          ),
+          Paint()..color = Color.lerp(const Color(0xFF4A0000), Colors.redAccent, intensity)!,
+        );
+      }
+      // Track (background for moving)
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(labelW + movW, y, maxBarW - movW, halfH),
+          const Radius.circular(2),
+        ),
+        Paint()..color = const Color(0xFF1A0000),
+      );
+
+      // Static bar (bottom half of row)
+      final staW = staE / 100.0 * maxBarW;
+      final staY = y + halfH + barGap;
+      if (staW > 0) {
+        final intensity = 0.3 + 0.7 * (staE / 100.0);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(labelW, staY, staW, halfH),
+            const Radius.circular(2),
+          ),
+          Paint()..color = Color.lerp(const Color(0xFF00004A), Colors.blueAccent, intensity)!,
+        );
+      }
+      // Track (background for static)
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(labelW + staW, staY, maxBarW - staW, halfH),
+          const Radius.circular(2),
+        ),
+        Paint()..color = const Color(0xFF00001A),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_RangeProfilePainter old) => old.data != data;
 }
 
 class _StateView extends StatelessWidget {

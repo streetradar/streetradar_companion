@@ -253,15 +253,7 @@ class YoloController extends ChangeNotifier {
   }
 
   Future<void> _initDepth() async {
-    try {
-      _depth = DepthService();
-      await _depth!.loadModel();
-      _depthEnabled = true;
-      debugPrint('Depth model loaded');
-    } catch (e) {
-      _depthEnabled = false;
-      debugPrint('Depth model failed to load: $e (continuing without depth)');
-    }
+    _depthEnabled = false;
   }
 
   Future<void> _loadModel() async {

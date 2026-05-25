@@ -464,12 +464,25 @@ class _GateBarPainter extends CustomPainter {
 }
 
 // ---- Sensitivity control ---------------------------------------------------
-class _SensitivityBar extends StatelessWidget {
+// Uses local state so the knob tracks the finger immediately,
+// but only sends the command to the sensor on release (onChangeEnd)
+// to avoid hammering the httpd task with blocking UART config sequences.
+class _SensitivityBar extends StatefulWidget {
   final Esp32Service svc;
   const _SensitivityBar({required this.svc});
 
   @override
+  State<_SensitivityBar> createState() => _SensitivityBarState();
+}
+
+class _SensitivityBarState extends State<_SensitivityBar> {
+  double? _dragging;
+
+  @override
   Widget build(BuildContext context) {
+    final committed = widget.svc.sensitivity.toDouble();
+    final display = _dragging ?? committed;
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       child: Column(
@@ -483,7 +496,7 @@ class _SensitivityBar extends StatelessWidget {
               ),
               const Spacer(),
               Text(
-                '${svc.sensitivity}%',
+                '${display.round()}%',
                 style: const TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.bold,
@@ -502,11 +515,15 @@ class _SensitivityBar extends StatelessWidget {
               thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
             ),
             child: Slider(
-              value: svc.sensitivity.toDouble(),
+              value: display,
               min: 0,
               max: 100,
               divisions: 20,
-              onChanged: (v) => svc.setSensitivity(v.round()),
+              onChanged: (v) => setState(() => _dragging = v),
+              onChangeEnd: (v) {
+                setState(() => _dragging = null);
+                widget.svc.setSensitivity(v.round());
+              },
             ),
           ),
           Row(
