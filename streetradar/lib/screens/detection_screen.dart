@@ -5,6 +5,7 @@ import '../models/detection_models.dart';
 import '../services/esp32_service.dart';
 import '../services/yolo_controller.dart';
 import '../widgets/bbox_painter.dart';
+import '../widgets/depth_heatmap_painter.dart';
 import 'calibration_screen.dart';
 
 class DetectionScreen extends StatefulWidget {
@@ -78,6 +79,14 @@ class _DetectionScreenState extends State<DetectionScreen>
                       gaplessPlayback: true,
                       filterQuality: FilterQuality.low,
                     ),
+                    if (ctrl.latestDepthMap != null)
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: DepthView(
+                            depthMap: ctrl.latestDepthMap,
+                          ),
+                        ),
+                      ),
                     _BboxOverlay(
                       detections: ctrl.frame.detections,
                       imageWidth: ctrl.frame.imageWidth,

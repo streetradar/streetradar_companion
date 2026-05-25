@@ -6,6 +6,7 @@ import 'package:streetradar/models/radar_data.dart';
 import 'screens/home_screen.dart';
 import 'screens/detection_screen.dart';
 import 'screens/alerts_screen.dart';
+import 'screens/radar_screen.dart';
 import 'services/esp32_service.dart';
 import 'services/yolo_controller.dart';
 
@@ -65,6 +66,7 @@ class _ShellState extends State<_Shell> {
     HomeScreen(),
     DetectionScreen(),
     AlertsScreen(),
+    RadarScreen(),
   ];
 
   @override
@@ -105,6 +107,11 @@ class _ShellState extends State<_Shell> {
               child: const Icon(Icons.notifications),
             ),
             label: 'Alerts',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.radar_outlined),
+            selectedIcon: Icon(Icons.radar),
+            label: 'Radar',
           ),
         ],
       ),

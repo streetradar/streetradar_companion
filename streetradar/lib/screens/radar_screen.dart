@@ -15,15 +15,19 @@ class RadarScreen extends StatelessWidget {
     return Scaffold(
       backgroundColor: const Color(0xFF0D1117),
       body: SafeArea(
-        child: Column(
-          children: [
-            _Header(svc: svc),
-            Expanded(
+        child: CustomScrollView(
+          slivers: [
+            SliverToBoxAdapter(child: _Header(svc: svc)),
+            SliverToBoxAdapter(
               child: _RadarCanvas(data: data, sensitivity: svc.sensitivity),
             ),
-            _NearbyList(data: data),
-            _SensitivityBar(svc: svc),
-            const SizedBox(height: 8),
+            SliverToBoxAdapter(child: _NearbyList(data: data)),
+            SliverToBoxAdapter(
+              child: _SectionLabel(label: 'Range Profile'),
+            ),
+            SliverToBoxAdapter(child: _GateEnergyChart(data: data)),
+            SliverToBoxAdapter(child: _SensitivityBar(svc: svc)),
+            const SliverToBoxAdapter(child: SizedBox(height: 16)),
           ],
         ),
       ),
@@ -236,6 +240,227 @@ class _ObjectRow extends StatelessWidget {
       ),
     );
   }
+}
+
+// ---- Section label ---------------------------------------------------------
+class _SectionLabel extends StatelessWidget {
+  final String label;
+  const _SectionLabel({required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Text(
+        label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 14,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}
+
+// ---- Gate energy bar chart -------------------------------------------------
+// Displays the raw per-gate energy profile from the mmWave sensor.
+// Each gate represents ~0.75 m (LD2410C) or ~0.70 m (LD2420).
+// Red bars = moving energy, blue bars = stationary energy, stacked side-by-side.
+class _GateEnergyChart extends StatelessWidget {
+  final RadarData? data;
+  const _GateEnergyChart({required this.data});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 12),
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0A0F1E),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF1E2D4A)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Legend
+          Row(
+            children: [
+              _LegendDot(color: const Color(0xFFE53935), label: 'Moving'),
+              const SizedBox(width: 16),
+              _LegendDot(color: const Color(0xFF1565C0), label: 'Static'),
+            ],
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 120,
+            child: data == null
+                ? Center(
+                    child: Text(
+                      'Awaiting radar data…',
+                      style: TextStyle(
+                        color: Colors.blueGrey.shade500,
+                        fontSize: 12,
+                      ),
+                    ),
+                  )
+                : CustomPaint(
+                    size: const Size(double.infinity, 120),
+                    painter: _GateBarPainter(data: data!),
+                  ),
+          ),
+          const SizedBox(height: 4),
+          // X-axis label
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                '0 m',
+                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 9),
+              ),
+              Text(
+                '← Distance from sensor →',
+                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 9),
+              ),
+              Text(
+                data != null
+                    ? '${data!.maxRangeM.toStringAsFixed(1)} m'
+                    : '— m',
+                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 9),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LegendDot extends StatelessWidget {
+  final Color color;
+  final String label;
+  const _LegendDot({required this.color, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Container(
+          width: 10,
+          height: 10,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 5),
+        Text(
+          label,
+          style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 11),
+        ),
+      ],
+    );
+  }
+}
+
+class _GateBarPainter extends CustomPainter {
+  final RadarData data;
+  const _GateBarPainter({required this.data});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final gates = data.gateCount;
+    final barGroupWidth = size.width / gates;
+    final barWidth = barGroupWidth * 0.38;
+    final gap = barGroupWidth * 0.04;
+    const topPad = 4.0;
+    final chartH = size.height - topPad;
+
+    final movPaint = Paint()..color = const Color(0xFFE53935);
+    final staPaint = Paint()..color = const Color(0xFF1565C0);
+    final gridPaint = Paint()
+      ..color = const Color(0xFF1E2D4A)
+      ..strokeWidth = 0.5;
+
+    // Horizontal grid lines at 25%, 50%, 75%, 100%
+    for (final pct in [0.25, 0.5, 0.75, 1.0]) {
+      final y = topPad + chartH * (1 - pct);
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
+    }
+
+    for (int g = 0; g < gates; g++) {
+      final movE = data.movingGates[g].clamp(0, 100) / 100.0;
+      final staE = data.staticGates[g].clamp(0, 100) / 100.0;
+      final groupX = g * barGroupWidth;
+
+      // Moving bar (left of pair)
+      final movH = movE * chartH;
+      if (movH > 0) {
+        canvas.drawRRect(
+          RRect.fromRectAndCorners(
+            Rect.fromLTWH(
+              groupX + gap,
+              topPad + chartH - movH,
+              barWidth,
+              movH,
+            ),
+            topLeft: const Radius.circular(2),
+            topRight: const Radius.circular(2),
+          ),
+          movPaint
+            ..color = Color.lerp(
+              const Color(0xFF5C1010),
+              const Color(0xFFFF5252),
+              movE,
+            )!,
+        );
+      }
+
+      // Static bar (right of pair)
+      final staH = staE * chartH;
+      if (staH > 0) {
+        canvas.drawRRect(
+          RRect.fromRectAndCorners(
+            Rect.fromLTWH(
+              groupX + gap + barWidth + gap,
+              topPad + chartH - staH,
+              barWidth,
+              staH,
+            ),
+            topLeft: const Radius.circular(2),
+            topRight: const Radius.circular(2),
+          ),
+          staPaint
+            ..color = Color.lerp(
+              const Color(0xFF0D1A3A),
+              const Color(0xFF42A5F5),
+              staE,
+            )!,
+        );
+      }
+
+      // Gate distance tick label (every other gate)
+      if (g % 2 == 0) {
+        final distM = (g + 1) * data.gateWidthM;
+        final label = distM.toStringAsFixed(1);
+        final tp = TextPainter(
+          text: TextSpan(
+            text: label,
+            style: TextStyle(
+              color: Colors.blueGrey.shade600,
+              fontSize: 8,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        tp.paint(
+          canvas,
+          Offset(groupX + barGroupWidth / 2 - tp.width / 2, size.height - tp.height),
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_GateBarPainter old) => old.data != data;
 }
 
 // ---- Sensitivity control ---------------------------------------------------
