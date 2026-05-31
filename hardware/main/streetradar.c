@@ -4,17 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "driver/ledc.h"
 #include "driver/uart.h"
-#include "esp_camera.h"
-#include "esp_event.h"
-#include "esp_http_server.h"
+#include "esp_bt.h"
+#include "esp_bt_main.h"
+#include "esp_gap_ble_api.h"
+#include "esp_gatts_api.h"
 #include "esp_log.h"
-#include "esp_netif.h"
-#include "esp_pm.h"
-#include "esp_psram.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -29,35 +25,19 @@ static const char *TAG = "StreetRadar";
 #if CONFIG_STREETRADAR_SENSOR_LD2410C
   #define SENSOR_NAME         "HLK-LD2410C"
   #define SENSOR_BAUD         256000
-  #define SENSOR_GATE_COUNT   9
+  #define SENSOR_GATE_COUNT   5
   #define SENSOR_GATE_WIDTH_M "0.75"
 #elif CONFIG_STREETRADAR_SENSOR_LD2420
   #define SENSOR_NAME         "HLK-LD2420"
   #define SENSOR_BAUD         115200
-  #define SENSOR_GATE_COUNT   16
+  #define SENSOR_GATE_COUNT   8
   #define SENSOR_GATE_WIDTH_M "0.70"
 #else
   #error "No radar sensor selected. Run idf.py menuconfig -> StreetRadar Configuration."
 #endif
 
 // ============================================================================
-// Wi-Fi AP config
-// ============================================================================
-#define AP_SSID         "StreetRadar_AP"
-#define AP_PASS         ""
-#define AP_CHANNEL      1
-#define AP_MAX_CONN     4
-#define AP_BEACON_MS    100
-#define WIFI_TX_POWER   78   // 19.5 dBm in 0.25 dBm units
-
-// ============================================================================
-// WebSocket / HTTP server
-// ============================================================================
-#define MAX_WS_CLIENTS  4
-#define HTTP_MAX_OPEN_SOCKETS  5
-
-// ============================================================================
-// XIAO ESP32S3 Sense radar UART defaults
+// Radar UART
 // ============================================================================
 #define RADAR_UART_PORT  UART_NUM_1
 #define RADAR_TXD        CONFIG_STREETRADAR_RADAR_TX_PIN
@@ -65,9 +45,23 @@ static const char *TAG = "StreetRadar";
 #define RADAR_RX_BUF     512
 
 // ============================================================================
-// Camera defaults
+// BLE config
 // ============================================================================
-#define CAMERA_XCLK_HZ   20000000
+#define BLE_DEVICE_NAME      "StreetRadar"
+#define BLE_MAX_PAYLOAD      256
+#define GATT_SVC_UUID_LEN    16
+#define GATT_CHAR_UUID_LEN   16
+
+// Service UUID:  f0debc9a-7856-3412-f0de-bc9a78563412
+// UUID byte order: TimeLow(LE), TimeMid(LE), TimeHigh(LE), ClockSeq(BE), Node(BE)
+static const uint8_t SR_SVC_UUID[GATT_SVC_UUID_LEN] = {
+    0x9a,0xbc,0xde,0xf0, 0x56,0x78, 0x12,0x34,
+    0xf0,0xde,0xbc,0x9a, 0x78,0x56,0x34,0x12};
+
+// Characteristic UUID: 89674523-01ef-cdab-8967-452301efcdab
+static const uint8_t SR_CHAR_UUID[GATT_CHAR_UUID_LEN] = {
+    0x23,0x45,0x67,0x89, 0xef,0x01, 0xab,0xcd,
+    0x89,0x67,0x45,0x23, 0x01,0xef,0xcd,0xab};
 
 // ============================================================================
 // LD2410C frame constants
@@ -116,6 +110,8 @@ static const uint8_t LD2420_CMD_ENG_MODE[] = {
 #define LD2420_REG_MOVE_BASE  0x0020
 #define LD2420_REG_STILL_BASE 0x0030
 
+static void ld2420_write_reg(uint16_t reg, uint16_t value);
+
 #endif
 
 typedef struct {
@@ -127,231 +123,235 @@ typedef struct {
     int64_t updated_us;
 } radar_snapshot_t;
 
-typedef struct {
-    char buf[320];
-    size_t len;
-} bcast_t;
-
-static httpd_handle_t server = NULL;
-static volatile uint8_t g_sensitivity = 50;
-static bool g_camera_ready = false;
+static volatile bool g_ble_connected = false;
+static uint16_t g_ble_conn_id = 0;
+static uint16_t g_radar_handle = 0;
+static uint16_t g_radar_cccd_handle = 0;
+static bool g_radar_notify_enabled = false;
 static radar_snapshot_t g_radar = {0};
+static esp_gatt_if_t g_gatts_if = 0;
 
-static void sensor_set_sensitivity(uint8_t level);
+// Forward declarations
+static void ble_advertise(void);
 
-static bool camera_fb_has_jpeg_soi(const camera_fb_t *fb)
-{
-    return fb != NULL &&
-           fb->len >= 2 &&
-           fb->buf[0] == 0xFF &&
-           fb->buf[1] == 0xD8;
-}
-
-static void update_radar_snapshot(
-    uint8_t state,
-    uint16_t moving_dist_cm,
-    uint8_t moving_energy,
-    uint16_t static_dist_cm,
-    uint8_t static_energy)
-{
-    g_radar.state = state;
-    g_radar.moving_dist_cm = moving_dist_cm;
-    g_radar.moving_energy = moving_energy;
-    g_radar.static_dist_cm = static_dist_cm;
-    g_radar.static_energy = static_energy;
-    g_radar.updated_us = esp_timer_get_time();
-}
-
-static const char *camera_frame_size_name(framesize_t size)
-{
-    switch (size) {
-        case FRAMESIZE_QQVGA:
-            return "QQVGA";
-        case FRAMESIZE_QVGA:
-            return "QVGA";
-        case FRAMESIZE_VGA:
-            return "VGA";
-        default:
-            return "custom";
-    }
-}
+static uint16_t g_service_handle = 0;
 
 // ============================================================================
-// Power management
+// BLE send radar notification
 // ============================================================================
-static void pm_init(void)
+static void ble_notify_radar(const char *json, size_t len)
 {
-    esp_pm_config_t pm = {
-        .max_freq_mhz = 240,
-        .min_freq_mhz = 80,
-        .light_sleep_enable = false,
-    };
-    esp_err_t err = esp_pm_configure(&pm);
-    if (err == ESP_OK) {
-        ESP_LOGI(TAG, "CPU freq scaling enabled: 80-240 MHz");
-    } else {
-        ESP_LOGW(TAG, "CONFIG_PM_ENABLE not set; power management disabled");
-    }
-}
-
-// ============================================================================
-// Wi-Fi soft-AP
-// ============================================================================
-static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
-        wifi_event_ap_staconnected_t *e = data;
-        ESP_LOGI(TAG, "Client connected MAC:%02x:%02x:%02x:%02x:%02x:%02x",
-                 e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
-    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
-        wifi_event_ap_stadisconnected_t *e = data;
-        ESP_LOGI(TAG, "Client disconnected MAC:%02x:%02x:%02x:%02x:%02x:%02x",
-                 e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5]);
-    }
-}
-
-static void wifi_init_softap(void)
-{
-    esp_netif_create_default_wifi_ap();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL));
-
-    wifi_config_t wcfg = {
-        .ap = {
-            .ssid = AP_SSID,
-            .ssid_len = strlen(AP_SSID),
-            .channel = AP_CHANNEL,
-            .password = AP_PASS,
-            .max_connection = AP_MAX_CONN,
-            .authmode = WIFI_AUTH_OPEN,
-            .beacon_interval = AP_BEACON_MS,
-        },
-    };
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wcfg));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(WIFI_TX_POWER));
-
-    ESP_LOGI(TAG, "AP started SSID=%s IP=192.168.4.1", AP_SSID);
-}
-
-// ============================================================================
-// Camera
-// ============================================================================
-static void camera_init(void)
-{
-    const bool has_psram = esp_psram_is_initialized();
-    const framesize_t frame_size = has_psram ? FRAMESIZE_VGA : FRAMESIZE_QQVGA;
-    const int jpeg_quality = has_psram ? CONFIG_STREETRADAR_CAMERA_JPEG_QUALITY : 20;
-
-    camera_config_t config = {
-        .pin_pwdn = XIAO_CAM_PIN_PWDN,
-        .pin_reset = XIAO_CAM_PIN_RESET,
-        .pin_xclk = XIAO_CAM_PIN_XCLK,
-        .pin_sccb_sda = XIAO_CAM_PIN_SIOD,
-        .pin_sccb_scl = XIAO_CAM_PIN_SIOC,
-        .pin_d7 = XIAO_CAM_PIN_Y9,
-        .pin_d6 = XIAO_CAM_PIN_Y8,
-        .pin_d5 = XIAO_CAM_PIN_Y7,
-        .pin_d4 = XIAO_CAM_PIN_Y6,
-        .pin_d3 = XIAO_CAM_PIN_Y5,
-        .pin_d2 = XIAO_CAM_PIN_Y4,
-        .pin_d1 = XIAO_CAM_PIN_Y3,
-        .pin_d0 = XIAO_CAM_PIN_Y2,
-        .pin_vsync = XIAO_CAM_PIN_VSYNC,
-        .pin_href = XIAO_CAM_PIN_HREF,
-        .pin_pclk = XIAO_CAM_PIN_PCLK,
-        .xclk_freq_hz = CAMERA_XCLK_HZ,
-        .ledc_timer = LEDC_TIMER_0,
-        .ledc_channel = LEDC_CHANNEL_0,
-        .pixel_format = PIXFORMAT_JPEG,
-        .frame_size = frame_size,
-        .jpeg_quality = jpeg_quality,
-        .fb_count = has_psram ? 2 : 1,
-        .grab_mode = has_psram ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY,
-        .fb_location = has_psram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM,
-    };
-
-    esp_err_t err = esp_camera_init(&config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_camera_init failed: %s", esp_err_to_name(err));
+    if (!g_ble_connected || !g_radar_notify_enabled || g_radar_handle == 0) {
         return;
     }
-
-    sensor_t *sensor = esp_camera_sensor_get();
-    if (sensor != NULL) {
-        sensor->set_brightness(sensor, 0);
-        sensor->set_saturation(sensor, 0);
-        sensor->set_framesize(sensor, frame_size);
-    }
-
-    // Discard the first few frames after sensor startup; the OV2640 can emit
-    // incomplete JPEG buffers immediately after init, especially in tight DRAM
-    // fallback mode when PSRAM is unavailable.
-    for (int i = 0; i < 3; i++) {
-        camera_fb_t *warmup = esp_camera_fb_get();
-        if (warmup != NULL) {
-            esp_camera_fb_return(warmup);
-        }
-        vTaskDelay(pdMS_TO_TICKS(30));
-    }
-
-    g_camera_ready = true;
-    ESP_LOGI(TAG, "Camera ready: frame=%s jpeg_quality=%d psram=%s",
-             camera_frame_size_name(frame_size),
-             jpeg_quality,
-             has_psram ? "yes" : "no");
+    esp_ble_gatts_send_indicate(
+        g_gatts_if, g_ble_conn_id, g_radar_handle,
+        (uint16_t)len, (uint8_t *)json, false);
 }
 
 // ============================================================================
-// WebSocket broadcast (queued into httpd task for thread safety)
+// GAP event handler
 // ============================================================================
-static void broadcast_work(void *arg)
+static void gap_event_handler(esp_gap_ble_cb_event_t event,
+                              esp_ble_gap_cb_param_t *param)
 {
-    bcast_t *ctx = arg;
-    size_t n = MAX_WS_CLIENTS;
-    int fds[MAX_WS_CLIENTS];
-    if (httpd_get_client_list(server, &n, fds) == ESP_OK) {
-        for (size_t i = 0; i < n; i++) {
-            if (httpd_ws_get_fd_info(server, fds[i]) != HTTPD_WS_CLIENT_WEBSOCKET) {
-                continue;
-            }
-            httpd_ws_frame_t fr = {
-                .type = HTTPD_WS_TYPE_TEXT,
-                .payload = (uint8_t *)ctx->buf,
-                .len = ctx->len,
-                .final = true,
+    switch (event) {
+    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+        ble_advertise();
+        break;
+    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+        if (param->adv_start_cmpl.status != ESP_BT_STATUS_SUCCESS) {
+            ESP_LOGE(TAG, "BLE adv start failed: %d", param->adv_start_cmpl.status);
+        } else {
+            ESP_LOGI(TAG, "BLE advertising started");
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+// ============================================================================
+// GATTS event handler
+// ============================================================================
+static void gatts_event_handler(esp_gatts_cb_event_t event,
+                                esp_gatt_if_t iface,
+                                esp_ble_gatts_cb_param_t *param)
+{
+    switch (event) {
+    case ESP_GATTS_REG_EVT:
+        if (param->reg.status != ESP_GATT_OK) {
+            ESP_LOGE(TAG, "GATTS reg failed: %d", param->reg.status);
+            return;
+        }
+        g_gatts_if = iface;
+
+        esp_ble_gap_set_device_name(BLE_DEVICE_NAME);
+
+        static esp_ble_adv_data_t adv_data = {
+            .set_scan_rsp = false,
+            .include_name = true,
+            .include_txpower = false,
+            .appearance = 0x00,
+            .manufacturer_len = 0,
+            .p_manufacturer_data = NULL,
+            .service_data_len = 0,
+            .p_service_data = NULL,
+            .service_uuid_len = GATT_SVC_UUID_LEN,
+            .p_service_uuid = (uint8_t *)SR_SVC_UUID,
+            .flag = (ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT),
+        };
+        esp_ble_gap_config_adv_data(&adv_data);
+
+        {
+            esp_gatt_srvc_id_t svc_id = {
+                .is_primary = true,
+                .id = {.inst_id = 0},
             };
-            httpd_ws_send_frame_async(server, fds[i], &fr);
+            svc_id.id.uuid.len = GATT_SVC_UUID_LEN;
+            memcpy(svc_id.id.uuid.uuid.uuid128, SR_SVC_UUID, GATT_SVC_UUID_LEN);
+            esp_ble_gatts_create_service(iface, &svc_id, 4);
         }
+        break;
+
+    case ESP_GATTS_CREATE_EVT:
+        if (param->create.status != ESP_GATT_OK) {
+            ESP_LOGE(TAG, "GATTS create svc failed: %d", param->create.status);
+            return;
+        }
+        g_service_handle = param->create.service_handle;
+        esp_ble_gatts_start_service(g_service_handle);
+        {
+            esp_bt_uuid_t char_uuid = {
+                .len = GATT_CHAR_UUID_LEN,
+            };
+            memcpy(char_uuid.uuid.uuid128, SR_CHAR_UUID, GATT_CHAR_UUID_LEN);
+            esp_ble_gatts_add_char(
+                g_service_handle, &char_uuid,
+                ESP_GATT_PERM_READ,
+                ESP_GATT_CHAR_PROP_BIT_READ | ESP_GATT_CHAR_PROP_BIT_NOTIFY,
+                NULL, NULL);
+        }
+        break;
+
+    case ESP_GATTS_ADD_CHAR_EVT:
+        if (param->add_char.status == ESP_GATT_OK) {
+            g_radar_handle = param->add_char.attr_handle;
+            ESP_LOGI(TAG, "Radar char handle: %d", g_radar_handle);
+            esp_bt_uuid_t cccd_uuid = {
+                .len = ESP_UUID_LEN_16,
+                .uuid = {.uuid16 = ESP_GATT_UUID_CHAR_CLIENT_CONFIG},
+            };
+            esp_ble_gatts_add_char_descr(
+                g_service_handle, &cccd_uuid,
+                ESP_GATT_PERM_READ | ESP_GATT_PERM_WRITE,
+                NULL, NULL);
+        }
+        break;
+
+    case ESP_GATTS_ADD_CHAR_DESCR_EVT:
+        if (param->add_char_descr.status == ESP_GATT_OK) {
+            g_radar_cccd_handle = param->add_char_descr.attr_handle;
+            ESP_LOGI(TAG, "CCCD handle: %d", g_radar_cccd_handle);
+        }
+        break;
+
+    case ESP_GATTS_START_EVT:
+        ESP_LOGI(TAG, "GATT service started");
+        ble_advertise();
+        break;
+
+    case ESP_GATTS_CONNECT_EVT:
+        ESP_LOGI(TAG, "BLE connected: conn_id=%d", param->connect.conn_id);
+        g_ble_connected = true;
+        g_ble_conn_id = param->connect.conn_id;
+        break;
+
+    case ESP_GATTS_DISCONNECT_EVT:
+        ESP_LOGI(TAG, "BLE disconnected: reason=%d", param->disconnect.reason);
+        g_ble_connected = false;
+        g_radar_notify_enabled = false;
+        g_ble_conn_id = 0;
+        ble_advertise();
+        break;
+
+    case ESP_GATTS_READ_EVT:
+        if (param->read.need_rsp) {
+            esp_gatt_rsp_t rsp = {0};
+            rsp.attr_value.handle = param->read.handle;
+            rsp.attr_value.len = 0;
+            esp_ble_gatts_send_response(g_gatts_if, param->read.conn_id,
+                param->read.trans_id, ESP_GATT_OK, &rsp);
+        }
+        break;
+
+    case ESP_GATTS_WRITE_EVT:
+        if (param->write.handle == g_radar_cccd_handle &&
+            param->write.len == 2) {
+            uint16_t val = param->write.value[0] | (param->write.value[1] << 8);
+            g_radar_notify_enabled = (val == 0x0001);
+            ESP_LOGI(TAG, "Radar notify %s", g_radar_notify_enabled ? "enabled" : "disabled");
+        }
+        if (param->write.need_rsp) {
+            esp_ble_gatts_send_response(g_gatts_if, param->write.conn_id,
+                param->write.trans_id, ESP_GATT_OK, NULL);
+        }
+        break;
+
+    default:
+        break;
     }
-    free(ctx);
 }
 
-static void ws_broadcast(const char *data, size_t len)
+// ============================================================================
+// BLE advertise
+// ============================================================================
+static void ble_advertise(void)
 {
-    if (!server || len == 0) {
-        return;
-    }
+    esp_ble_adv_params_t adv_params = {
+        .adv_int_min = 0x20,
+        .adv_int_max = 0x40,
+        .adv_type = ADV_TYPE_IND,
+        .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
+        .channel_map = ADV_CHNL_ALL,
+        .adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+    };
+    esp_ble_gap_start_advertising(&adv_params);
+}
 
-    bcast_t *ctx = malloc(sizeof(bcast_t));
-    if (ctx == NULL) {
-        return;
-    }
+// ============================================================================
+// BLE init
+// ============================================================================
+static void ble_init(void)
+{
+    ESP_LOGI(TAG, "Initializing BLE (Bluedroid)...");
 
-    const size_t copy_len = len < sizeof(ctx->buf) - 1 ? len : sizeof(ctx->buf) - 1;
-    memcpy(ctx->buf, data, copy_len);
-    ctx->buf[copy_len] = '\0';
-    ctx->len = copy_len;
+    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
 
-    if (httpd_queue_work(server, broadcast_work, ctx) != ESP_OK) {
-        free(ctx);
-    }
+    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
+    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
+
+    ESP_ERROR_CHECK(esp_bluedroid_init());
+    ESP_ERROR_CHECK(esp_bluedroid_enable());
+
+    // Disable BLE security — no pairing/bonding required
+    esp_ble_auth_req_t auth_req = ESP_LE_AUTH_NO_BOND;
+    esp_ble_io_cap_t iocap = ESP_IO_CAP_NONE;
+    uint8_t key_size = 16;
+    uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+    esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth_req, sizeof(auth_req));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap, sizeof(iocap));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(key_size));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(init_key));
+    esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(rsp_key));
+
+    ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_event_handler));
+    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(gatts_event_handler));
+    ESP_ERROR_CHECK(esp_ble_gatts_app_register(0));
+
+    ESP_LOGI(TAG, "BLE initialized, device name: %s", BLE_DEVICE_NAME);
 }
 
 // ============================================================================
@@ -361,194 +361,6 @@ static void send_cmd(const uint8_t *cmd, size_t len)
 {
     uart_write_bytes(RADAR_UART_PORT, cmd, len);
     vTaskDelay(pdMS_TO_TICKS(100));
-}
-
-// ============================================================================
-// HTTP handlers
-// ============================================================================
-static esp_err_t capture_handler(httpd_req_t *req)
-{
-    if (!g_camera_ready) {
-        httpd_resp_set_status(req, "503 Service Unavailable");
-        httpd_resp_sendstr(req, "camera not ready");
-        return ESP_OK;
-    }
-
-    camera_fb_t *fb = NULL;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        fb = esp_camera_fb_get();
-        if (camera_fb_has_jpeg_soi(fb)) {
-            break;
-        }
-        if (fb != NULL) {
-            ESP_LOGW(TAG, "Discarding invalid JPEG frame (attempt %d)", attempt + 1);
-            esp_camera_fb_return(fb);
-            fb = NULL;
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-
-    if (fb == NULL) {
-        httpd_resp_set_status(req, "503 Service Unavailable");
-        httpd_resp_sendstr(req, "camera capture failed or invalid jpeg");
-        return ESP_OK;
-    }
-
-    httpd_resp_set_type(req, "image/jpeg");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-    httpd_resp_set_hdr(req, "Pragma", "no-cache");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-    const esp_err_t err = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-    esp_camera_fb_return(fb);
-    return err;
-}
-
-static esp_err_t stream_handler(httpd_req_t *req)
-{
-    httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=frame");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-
-    char part_hdr[64];
-    esp_err_t err = ESP_OK;
-
-    while (err == ESP_OK) {
-        camera_fb_t *fb = esp_camera_fb_get();
-        if (fb == NULL || !camera_fb_has_jpeg_soi(fb)) {
-            if (fb) esp_camera_fb_return(fb);
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-
-        int hlen = snprintf(part_hdr, sizeof(part_hdr),
-            "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n", fb->len);
-
-        err = httpd_resp_send_chunk(req, "\r\n--frame\r\n", 12);
-        if (err == ESP_OK) err = httpd_resp_send_chunk(req, part_hdr, hlen);
-        if (err == ESP_OK) err = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
-        esp_camera_fb_return(fb);
-    }
-
-    return ESP_OK;
-}
-
-static esp_err_t health_handler(httpd_req_t *req)
-{
-    char body[256];
-    const int64_t age_ms = g_radar.updated_us > 0
-        ? (esp_timer_get_time() - g_radar.updated_us) / 1000
-        : -1;
-
-    const int len = snprintf(
-        body,
-        sizeof(body),
-        "{\"board\":\"xiao-esp32s3-sense\",\"sensor\":\"%s\","
-        "\"cameraReady\":%s,\"gateCount\":%d,\"gateWidthM\":%s,"
-        "\"radar\":{\"state\":%u,\"movingDistCm\":%u,\"staticDistCm\":%u,\"ageMs\":%lld}}",
-        SENSOR_NAME,
-        g_camera_ready ? "true" : "false",
-        SENSOR_GATE_COUNT,
-        SENSOR_GATE_WIDTH_M,
-        g_radar.state,
-        g_radar.moving_dist_cm,
-        g_radar.static_dist_cm,
-        (long long)age_ms);
-
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, body, len);
-}
-
-// ============================================================================
-// WebSocket handler - receives commands from the Flutter app
-// ============================================================================
-static esp_err_t ws_handler(httpd_req_t *req)
-{
-    if (req->method == HTTP_GET) {
-        ESP_LOGI(TAG, "WS handshake");
-        return ESP_OK;
-    }
-
-    httpd_ws_frame_t fr = {.type = HTTPD_WS_TYPE_TEXT};
-
-    esp_err_t err = httpd_ws_recv_frame(req, &fr, 0);
-    if (err != ESP_OK || fr.len == 0) {
-        return err;
-    }
-
-    uint8_t buf[128] = {0};
-    if (fr.len >= sizeof(buf)) {
-        return ESP_FAIL;
-    }
-
-    fr.payload = buf;
-    err = httpd_ws_recv_frame(req, &fr, fr.len);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    buf[fr.len] = '\0';
-    ESP_LOGI(TAG, "WS rx: %s", (char *)buf);
-
-    if (strstr((char *)buf, "\"t\":\"s\"") != NULL) {
-        char *vp = strstr((char *)buf, "\"v\":");
-        if (vp != NULL) {
-            int val = 0;
-            if (sscanf(vp + 4, "%d", &val) == 1 && val >= 0 && val <= 100) {
-                g_sensitivity = (uint8_t)val;
-                sensor_set_sensitivity((uint8_t)val);
-            }
-        }
-    }
-
-    return ESP_OK;
-}
-
-static void start_webserver(void)
-{
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_open_sockets = HTTP_MAX_OPEN_SOCKETS;
-
-    if (httpd_start(&server, &cfg) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start HTTP server");
-        return;
-    }
-
-    httpd_uri_t ws_uri = {
-        .uri = "/ws",
-        .method = HTTP_GET,
-        .handler = ws_handler,
-        .is_websocket = true,
-    };
-
-    httpd_uri_t capture_uri = {
-        .uri = "/capture.jpg",
-        .method = HTTP_GET,
-        .handler = capture_handler,
-        .is_websocket = false,
-    };
-
-    httpd_uri_t stream_uri = {
-        .uri = "/stream",
-        .method = HTTP_GET,
-        .handler = stream_handler,
-        .is_websocket = false,
-    };
-
-    httpd_uri_t health_uri = {
-        .uri = "/health",
-        .method = HTTP_GET,
-        .handler = health_handler,
-        .is_websocket = false,
-    };
-
-    httpd_register_uri_handler(server, &ws_uri);
-    httpd_register_uri_handler(server, &capture_uri);
-    httpd_register_uri_handler(server, &stream_uri);
-    httpd_register_uri_handler(server, &health_uri);
-
-    ESP_LOGI(TAG, "HTTP endpoints: ws://192.168.4.1/ws  /stream  /capture.jpg");
 }
 
 // ============================================================================
@@ -579,146 +391,129 @@ static void radar_uart_init(void)
 }
 
 // ============================================================================
-// LD2410C - sensor init and sensitivity
+// LD2410C - sensor init (max sensitivity) and radar read
 // ============================================================================
 #if CONFIG_STREETRADAR_SENSOR_LD2410C
 
 static void sensor_init(void)
 {
-    ESP_LOGI(TAG, "Enabling LD2410C engineering mode...");
+    ESP_LOGI(TAG, "Configuring LD2410C: engineering mode + max sensitivity...");
+
     send_cmd(LD2410_CMD_ENTER_CONF, sizeof(LD2410_CMD_ENTER_CONF));
     send_cmd(LD2410_CMD_ENABLE_ENG, sizeof(LD2410_CMD_ENABLE_ENG));
-    send_cmd(LD2410_CMD_EXIT_CONF, sizeof(LD2410_CMD_EXIT_CONF));
-    ESP_LOGI(TAG, "LD2410C engineering mode enabled");
-}
 
-static void sensor_set_sensitivity(uint8_t level)
-{
-    const uint8_t thr = (uint8_t)(95u - (level * 90u / 100u));
+    // Max sensitivity: set all gate thresholds to minimum (5)
     uint8_t cmd[] = {
         0xFD,0xFC,0xFB,0xFA,
-        0x0E,0x00,              // 14 bytes of data follow
-        0x64,0x00,              // command 0x0064: set gate sensitivity
-        0xFF,0xFF,0x00,0x00,    // gate index (uint32 LE): 0xFFFF = all gates
-        thr, 0x00,0x00,0x00,    // moving energy threshold (uint32 LE)
-        thr, 0x00,0x00,0x00,    // static energy threshold (uint32 LE)
+        0x0E,0x00,
+        0x64,0x00,
+        0xFF,0xFF,0x00,0x00,  // all gates
+        0x05,0x00,0x00,0x00,  // moving threshold = 5 (min = max sensitivity)
+        0x05,0x00,0x00,0x00,  // static threshold = 5
         0x04,0x03,0x02,0x01,
     };
-
-    send_cmd(LD2410_CMD_ENTER_CONF, sizeof(LD2410_CMD_ENTER_CONF));
     send_cmd(cmd, sizeof(cmd));
-    send_cmd(LD2410_CMD_ENABLE_ENG, sizeof(LD2410_CMD_ENABLE_ENG));
-    send_cmd(LD2410_CMD_EXIT_CONF, sizeof(LD2410_CMD_EXIT_CONF));
 
-    ESP_LOGI(TAG, "LD2410C sensitivity %u -> threshold %u", level, thr);
+    send_cmd(LD2410_CMD_EXIT_CONF, sizeof(LD2410_CMD_EXIT_CONF));
+    ESP_LOGI(TAG, "LD2410C configured: %d gates, max sensitivity", SENSOR_GATE_COUNT);
 }
 
 static void radar_read_task(void *arg)
 {
     uint8_t rx[RADAR_RX_BUF];
-    char json[320];
-    uint32_t cycles = 0;
-    uint32_t rx_total = 0;
+    char json[BLE_MAX_PAYLOAD];
     uint32_t frames = 0;
 
     while (1) {
         int len = uart_read_bytes(RADAR_UART_PORT, rx, sizeof(rx) - 1, pdMS_TO_TICKS(50));
-        cycles++;
-
         if (len <= 0) {
-            if (cycles % 143 == 0) {
-                ESP_LOGW(TAG, "No UART data after %lu cycles - check radar TX wire to GPIO%d",
-                         (unsigned long)cycles, RADAR_RXD);
-            }
-        } else {
-            rx_total += len;
-            if (rx_total == (uint32_t)len) {
-                ESP_LOGI(TAG, "First UART RX %d bytes: %02x %02x %02x %02x %02x %02x %02x %02x",
-                         len,
-                         rx[0], rx[1], rx[2], rx[3],
-                         len > 4 ? rx[4] : 0,
-                         len > 5 ? rx[5] : 0,
-                         len > 6 ? rx[6] : 0,
-                         len > 7 ? rx[7] : 0);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        for (int i = 0; i <= len - LD2410_BAS_LEN; i++) {
+            if (memcmp(&rx[i], LD2410_DATA_HDR, 4) != 0) {
+                continue;
             }
 
-            for (int i = 0; i <= len - LD2410_BAS_LEN; i++) {
-                if (memcmp(&rx[i], LD2410_DATA_HDR, 4) != 0) {
+            const uint8_t type = rx[i + 6];
+
+            if (type == 0x01 && i + LD2410_ENG_LEN <= len) {
+                if (memcmp(&rx[i + LD2410_ENG_TAIL], LD2410_DATA_TLR, 4) != 0) {
                     continue;
                 }
 
-                const uint8_t type = rx[i + 6];
+                const uint8_t state = rx[i + 8];
+                const uint16_t m_dist = (uint16_t)(rx[i + 9] | (rx[i + 10] << 8));
+                const uint8_t m_eng = rx[i + 11];
+                const uint16_t s_dist = (uint16_t)(rx[i + 12] | (rx[i + 13] << 8));
+                const uint8_t s_eng = rx[i + 14];
 
-                if (type == 0x01 && i + LD2410_ENG_LEN <= len) {
-                    if (memcmp(&rx[i + LD2410_ENG_TAIL], LD2410_DATA_TLR, 4) != 0) {
-                        continue;
-                    }
+                g_radar.state = state;
+                g_radar.moving_dist_cm = m_dist;
+                g_radar.moving_energy = m_eng;
+                g_radar.static_dist_cm = s_dist;
+                g_radar.static_energy = s_eng;
+                g_radar.updated_us = esp_timer_get_time();
 
-                    const uint8_t state = rx[i + 8];
-                    const uint16_t m_dist = (uint16_t)(rx[i + 9] | (rx[i + 10] << 8));
-                    const uint8_t m_eng = rx[i + 11];
-                    const uint16_t s_dist = (uint16_t)(rx[i + 12] | (rx[i + 13] << 8));
-                    const uint8_t s_eng = rx[i + 14];
-
-                    uint8_t mg[9];
-                    uint8_t sg[9];
-                    for (int g = 0; g < 9; g++) {
-                        mg[g] = rx[i + 19 + g];
-                        sg[g] = rx[i + 28 + g];
-                    }
-
-                    update_radar_snapshot(state, m_dist, m_eng, s_dist, s_eng);
-
-                    frames++;
-                    if (frames == 1 || frames % 50 == 0) {
-                        ESP_LOGI(TAG, "ENG #%lu state=%u md=%u me=%u sd=%u se=%u",
-                                 (unsigned long)frames, state, m_dist, m_eng, s_dist, s_eng);
-                    }
-
-                    const int n = snprintf(
-                        json,
-                        sizeof(json),
-                        "{\"t\":\"r\",\"gn\":9,"
-                        "\"mg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
-                        "\"sg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d],"
-                        "\"state\":%u,\"md\":%u,\"me\":%u,\"sd\":%u,\"se\":%u}",
-                        mg[0], mg[1], mg[2], mg[3], mg[4], mg[5], mg[6], mg[7], mg[8],
-                        sg[0], sg[1], sg[2], sg[3], sg[4], sg[5], sg[6], sg[7], sg[8],
-                        state, m_dist, m_eng, s_dist, s_eng);
-
-                    ws_broadcast(json, n);
-                    i += LD2410_ENG_LEN - 1;
-                } else if (type == 0x02 && i + LD2410_BAS_LEN <= len) {
-                    if (memcmp(&rx[i + LD2410_BAS_TAIL], LD2410_DATA_TLR, 4) != 0) {
-                        continue;
-                    }
-
-                    const uint8_t state = rx[i + 8];
-                    const uint16_t m_dist = (uint16_t)(rx[i + 9] | (rx[i + 10] << 8));
-                    const uint8_t m_eng = rx[i + 11];
-                    const uint16_t s_dist = (uint16_t)(rx[i + 12] | (rx[i + 13] << 8));
-                    const uint8_t s_eng = rx[i + 14];
-
-                    update_radar_snapshot(state, m_dist, m_eng, s_dist, s_eng);
-
-                    frames++;
-                    if (frames == 1 || frames % 50 == 0) {
-                        ESP_LOGI(TAG, "BAS #%lu state=%u md=%u me=%u sd=%u se=%u",
-                                 (unsigned long)frames, state, m_dist, m_eng, s_dist, s_eng);
-                    }
-
-                    const int n = snprintf(
-                        json,
-                        sizeof(json),
-                        "{\"t\":\"r\",\"gn\":9,"
-                        "\"mg\":[0,0,0,0,0,0,0,0,0],"
-                        "\"sg\":[0,0,0,0,0,0,0,0,0],"
-                        "\"state\":%u,\"md\":%u,\"me\":%u,\"sd\":%u,\"se\":%u}",
-                        state, m_dist, m_eng, s_dist, s_eng);
-
-                    ws_broadcast(json, n);
-                    i += LD2410_BAS_LEN - 1;
+                int mg[SENSOR_GATE_COUNT];
+                int sg[SENSOR_GATE_COUNT];
+                for (int g = 0; g < SENSOR_GATE_COUNT; g++) {
+                    mg[g] = rx[i + 19 + g];
+                    sg[g] = rx[i + 28 + g];
                 }
+
+                frames++;
+                if (frames == 1 || frames % 50 == 0) {
+                    ESP_LOGI(TAG, "ENG #%lu state=%u md=%u me=%u sd=%u se=%u",
+                             (unsigned long)frames, state, m_dist, m_eng, s_dist, s_eng);
+                }
+
+                int n = snprintf(
+                    json, sizeof(json),
+                    "{\"t\":\"r\",\"gn\":%d,"
+                    "\"mg\":[%d,%d,%d,%d,%d],"
+                    "\"sg\":[%d,%d,%d,%d,%d],"
+                    "\"state\":%u,\"md\":%u,\"me\":%u,\"sd\":%u,\"se\":%u}",
+                    SENSOR_GATE_COUNT,
+                    mg[0], mg[1], mg[2], mg[3], mg[4],
+                    sg[0], sg[1], sg[2], sg[3], sg[4],
+                    state, m_dist, m_eng, s_dist, s_eng);
+
+                ble_notify_radar(json, n);
+                i += LD2410_ENG_LEN - 1;
+
+            } else if (type == 0x02 && i + LD2410_BAS_LEN <= len) {
+                if (memcmp(&rx[i + LD2410_BAS_TAIL], LD2410_DATA_TLR, 4) != 0) {
+                    continue;
+                }
+
+                const uint8_t state = rx[i + 8];
+                const uint16_t m_dist = (uint16_t)(rx[i + 9] | (rx[i + 10] << 8));
+                const uint8_t m_eng = rx[i + 11];
+                const uint16_t s_dist = (uint16_t)(rx[i + 12] | (rx[i + 13] << 8));
+                const uint8_t s_eng = rx[i + 14];
+
+                g_radar.state = state;
+                g_radar.moving_dist_cm = m_dist;
+                g_radar.moving_energy = m_eng;
+                g_radar.static_dist_cm = s_dist;
+                g_radar.static_energy = s_eng;
+                g_radar.updated_us = esp_timer_get_time();
+
+                frames++;
+
+                int n = snprintf(
+                    json, sizeof(json),
+                    "{\"t\":\"r\",\"gn\":%d,"
+                    "\"mg\":[0,0,0,0,0],"
+                    "\"sg\":[0,0,0,0,0],"
+                    "\"state\":%u,\"md\":%u,\"me\":%u,\"sd\":%u,\"se\":%u}",
+                    SENSOR_GATE_COUNT,
+                    state, m_dist, m_eng, s_dist, s_eng);
+
+                ble_notify_radar(json, n);
+                i += LD2410_BAS_LEN - 1;
             }
         }
 
@@ -729,17 +524,25 @@ static void radar_read_task(void *arg)
 #endif
 
 // ============================================================================
-// LD2420 - sensor init and sensitivity
+// LD2420 - sensor init (max sensitivity) and radar read
 // ============================================================================
 #if CONFIG_STREETRADAR_SENSOR_LD2420
 
 static void sensor_init(void)
 {
-    ESP_LOGI(TAG, "Configuring LD2420 engineering mode...");
+    ESP_LOGI(TAG, "Configuring LD2420: engineering mode + max sensitivity...");
+
     send_cmd(LD2420_CMD_ENTER_CONF, sizeof(LD2420_CMD_ENTER_CONF));
     send_cmd(LD2420_CMD_ENG_MODE, sizeof(LD2420_CMD_ENG_MODE));
+
+    // Max sensitivity: set all gate thresholds to minimum (10000)
+    for (int g = 0; g < 16; g++) {
+        ld2420_write_reg(LD2420_REG_MOVE_BASE + g, 10000);
+        ld2420_write_reg(LD2420_REG_STILL_BASE + g, 10000);
+    }
+
     send_cmd(LD2420_CMD_EXIT_CONF, sizeof(LD2420_CMD_EXIT_CONF));
-    ESP_LOGI(TAG, "LD2420 engineering mode enabled");
+    ESP_LOGI(TAG, "LD2420 configured: %d gates, max sensitivity", SENSOR_GATE_COUNT);
 }
 
 static void ld2420_write_reg(uint16_t reg, uint16_t value)
@@ -759,24 +562,10 @@ static void ld2420_write_reg(uint16_t reg, uint16_t value)
     send_cmd(cmd, sizeof(cmd));
 }
 
-static void sensor_set_sensitivity(uint8_t level)
-{
-    const uint16_t thr = (uint16_t)(60000u - (level * 50000u / 100u));
-
-    send_cmd(LD2420_CMD_ENTER_CONF, sizeof(LD2420_CMD_ENTER_CONF));
-    for (int g = 0; g < 16; g++) {
-        ld2420_write_reg(LD2420_REG_MOVE_BASE + g, thr);
-        ld2420_write_reg(LD2420_REG_STILL_BASE + g, thr);
-    }
-    send_cmd(LD2420_CMD_EXIT_CONF, sizeof(LD2420_CMD_EXIT_CONF));
-
-    ESP_LOGI(TAG, "LD2420 sensitivity %u -> threshold %u", level, thr);
-}
-
 static void radar_read_task(void *arg)
 {
     uint8_t rx[RADAR_RX_BUF];
-    char json[400];
+    char json[BLE_MAX_PAYLOAD];
 
     while (1) {
         int len = uart_read_bytes(RADAR_UART_PORT, rx, sizeof(rx) - 1, pdMS_TO_TICKS(50));
@@ -795,26 +584,30 @@ static void radar_read_task(void *arg)
                 const uint8_t state = rx[i + 7];
                 const uint16_t dist = (uint16_t)(rx[i + 8] | (rx[i + 9] << 8));
 
-                uint8_t g[16];
-                for (int k = 0; k < 16; k++) {
+                g_radar.state = state;
+                g_radar.moving_dist_cm = dist;
+                g_radar.moving_energy = 0;
+                g_radar.static_dist_cm = 0;
+                g_radar.static_energy = 0;
+                g_radar.updated_us = esp_timer_get_time();
+
+                int g[SENSOR_GATE_COUNT];
+                for (int k = 0; k < SENSOR_GATE_COUNT; k++) {
                     const uint16_t raw = (uint16_t)(rx[i + 10 + k * 2] | (rx[i + 11 + k * 2] << 8));
-                    g[k] = (uint8_t)(raw > 100 ? 100 : raw);
+                    g[k] = (int)(raw > 100 ? 100 : raw);
                 }
 
-                update_radar_snapshot(state, dist, 0, 0, 0);
-
-                const int n = snprintf(
-                    json,
-                    sizeof(json),
-                    "{\"t\":\"r\",\"gn\":16,"
-                    "\"mg\":[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d],"
-                    "\"sg\":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"
+                int n = snprintf(
+                    json, sizeof(json),
+                    "{\"t\":\"r\",\"gn\":%d,"
+                    "\"mg\":[%d,%d,%d,%d,%d,%d,%d,%d],"
+                    "\"sg\":[0,0,0,0,0,0,0,0],"
                     "\"state\":%u,\"md\":%u,\"me\":0,\"sd\":0,\"se\":0}",
+                    SENSOR_GATE_COUNT,
                     g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7],
-                    g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15],
                     state, dist);
 
-                ws_broadcast(json, n);
+                ble_notify_radar(json, n);
                 i += LD2420_FRAME_LEN - 1;
             }
         }
@@ -836,22 +629,15 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-
-    pm_init();
-    wifi_init_softap();
-    camera_init();
-    start_webserver();
-
+    ble_init();
     radar_uart_init();
     sensor_init();
-    sensor_set_sensitivity(g_sensitivity);
 
     xTaskCreate(radar_read_task, "radar", 4096, NULL, 5, NULL);
 
     ESP_LOGI(TAG,
-             "Ready board=XIAO ESP32S3 Sense sensor=%s ap=%s ws://192.168.4.1/ws http://192.168.4.1/capture.jpg",
+             "Ready board=XIAO ESP32S3 Sense sensor=%s gates=%d ble=%s",
              SENSOR_NAME,
-             AP_SSID);
+             SENSOR_GATE_COUNT,
+             BLE_DEVICE_NAME);
 }

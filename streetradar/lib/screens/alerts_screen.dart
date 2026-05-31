@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../models/radar_data.dart';
-import '../services/yolo_controller.dart';
+import '../services/alert_controller.dart';
 
 class AlertsScreen extends StatefulWidget {
   const AlertsScreen({super.key});
@@ -16,7 +16,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final svc = context.watch<YoloController>();
+    final svc = context.watch<AlertController>();
     final alerts = _filter == null
         ? svc.alerts
         : svc.alerts.where((a) => a.severity == _filter).toList();
@@ -32,19 +32,18 @@ class _AlertsScreenState extends State<AlertsScreen> {
         .length;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0D1117),
+      backgroundColor: Colors.grey.shade50,
       body: SafeArea(
         child: Column(
           children: [
-            // Header
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
               child: Row(
                 children: [
-                  const Text(
+                  Text(
                     'Alert History',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: Colors.grey.shade900,
                       fontSize: 22,
                       fontWeight: FontWeight.bold,
                     ),
@@ -53,30 +52,19 @@ class _AlertsScreenState extends State<AlertsScreen> {
                   if (svc.alerts.isNotEmpty)
                     TextButton.icon(
                       onPressed: () => setState(() => _filter = null),
-                      icon: const Icon(
-                        Icons.filter_list,
-                        color: Colors.white70,
-                        size: 16,
-                      ),
+                      icon: Icon(Icons.filter_list, color: Colors.grey.shade600, size: 16),
                       label: Text(
                         _filter == null ? 'Filter' : 'Clear',
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
+                        style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
                       ),
                       style: TextButton.styleFrom(
                         minimumSize: Size.zero,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                       ),
                     ),
                 ],
               ),
             ),
-            // Stats
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               child: Row(
@@ -84,7 +72,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                   _StatBadge(
                     label: 'Critical',
                     count: critical,
-                    color: Colors.redAccent,
+                    color: Colors.red,
                     selected: _filter == AlertSeverity.critical,
                     onTap: () => setState(
                       () => _filter = _filter == AlertSeverity.critical
@@ -96,7 +84,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                   _StatBadge(
                     label: 'Warnings',
                     count: warnings,
-                    color: Colors.orangeAccent,
+                    color: Colors.orange,
                     selected: _filter == AlertSeverity.warning,
                     onTap: () => setState(
                       () => _filter = _filter == AlertSeverity.warning
@@ -108,7 +96,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                   _StatBadge(
                     label: 'Info',
                     count: info,
-                    color: Colors.blueAccent,
+                    color: Colors.blue,
                     selected: _filter == AlertSeverity.info,
                     onTap: () => setState(
                       () => _filter = _filter == AlertSeverity.info
@@ -120,7 +108,6 @@ class _AlertsScreenState extends State<AlertsScreen> {
               ),
             ),
             const SizedBox(height: 8),
-            // List
             Expanded(
               child: alerts.isEmpty
                   ? Center(
@@ -129,7 +116,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                         children: [
                           Icon(
                             Icons.check_circle_outline,
-                            color: Colors.greenAccent.withValues(alpha: 0.6),
+                            color: Colors.green.withValues(alpha: 0.6),
                             size: 48,
                           ),
                           const SizedBox(height: 10),
@@ -138,7 +125,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                                 ? 'No alerts yet'
                                 : 'No alerts match this filter',
                             style: TextStyle(
-                              color: Colors.blueGrey.shade400,
+                              color: Colors.grey.shade500,
                               fontSize: 14,
                             ),
                           ),
@@ -182,13 +169,11 @@ class _StatBadge extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(vertical: 10),
           decoration: BoxDecoration(
-            color: selected
-                ? color.withValues(alpha: 0.25)
-                : const Color(0xFF141B2D),
+            color: selected ? color.withValues(alpha: 0.1) : Colors.white,
             borderRadius: BorderRadius.circular(10),
-            border: selected
-                ? Border.all(color: color.withValues(alpha: 0.6))
-                : null,
+            border: Border.all(
+              color: selected ? color.withValues(alpha: 0.6) : Colors.grey.shade200,
+            ),
           ),
           child: Column(
             children: [
@@ -202,7 +187,7 @@ class _StatBadge extends StatelessWidget {
               ),
               Text(
                 label,
-                style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 10),
+                style: TextStyle(color: Colors.grey.shade500, fontSize: 10),
               ),
             ],
           ),
@@ -218,9 +203,9 @@ class _AlertRow extends StatelessWidget {
   const _AlertRow({required this.alert});
 
   Color get _color => switch (alert.severity) {
-    AlertSeverity.critical => Colors.redAccent,
-    AlertSeverity.warning => Colors.orangeAccent,
-    AlertSeverity.info => Colors.blueAccent,
+    AlertSeverity.critical => Colors.red,
+    AlertSeverity.warning => Colors.orange,
+    AlertSeverity.info => Colors.blue,
   };
 
   IconData get _icon => switch (alert.severity) {
@@ -243,9 +228,18 @@ class _AlertRow extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: const Color(0xFF141B2D),
+        color: Colors.white,
         borderRadius: BorderRadius.circular(12),
-        border: Border(left: BorderSide(color: _color, width: 3)),
+        border: Border(
+          left: BorderSide(color: _color, width: 3),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 4,
+            offset: const Offset(0, 1),
+          ),
+        ],
       ),
       child: Row(
         children: [
@@ -253,7 +247,7 @@ class _AlertRow extends StatelessWidget {
             width: 36,
             height: 36,
             decoration: BoxDecoration(
-              color: _color.withValues(alpha: 0.15),
+              color: _color.withValues(alpha: 0.1),
               shape: BoxShape.circle,
             ),
             child: Icon(_icon, color: _color, size: 18),
@@ -267,8 +261,8 @@ class _AlertRow extends StatelessWidget {
                   children: [
                     Text(
                       alert.title,
-                      style: const TextStyle(
-                        color: Colors.white,
+                      style: TextStyle(
+                        color: Colors.grey.shade900,
                         fontWeight: FontWeight.w600,
                         fontSize: 13,
                       ),
@@ -276,20 +270,14 @@ class _AlertRow extends StatelessWidget {
                     const Spacer(),
                     Text(
                       _time(alert.timestamp),
-                      style: TextStyle(
-                        color: Colors.blueGrey.shade400,
-                        fontSize: 11,
-                      ),
+                      style: TextStyle(color: Colors.grey.shade400, fontSize: 11),
                     ),
                   ],
                 ),
                 const SizedBox(height: 2),
                 Text(
                   alert.subtitle,
-                  style: TextStyle(
-                    color: Colors.blueGrey.shade400,
-                    fontSize: 12,
-                  ),
+                  style: TextStyle(color: Colors.grey.shade500, fontSize: 12),
                 ),
               ],
             ),

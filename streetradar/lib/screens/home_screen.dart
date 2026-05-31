@@ -3,7 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../models/radar_data.dart';
 import '../services/esp32_service.dart';
-import '../services/yolo_controller.dart';
+import '../services/alert_controller.dart';
 
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
@@ -11,9 +11,9 @@ class HomeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final svc = context.watch<Esp32Service>();
-    final yolo = context.watch<YoloController>();
+    final alerts = context.watch<AlertController>();
     return Scaffold(
-      backgroundColor: const Color(0xFF0D1117),
+      backgroundColor: Colors.grey.shade50,
       body: SafeArea(
         child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -22,11 +22,11 @@ class HomeScreen extends StatelessWidget {
             children: [
               _Greeting(svc: svc),
               const SizedBox(height: 16),
-              _SafetyScoreCard(alerts: yolo.alerts),
+              _SafetyScoreCard(alerts: alerts.alerts),
               const SizedBox(height: 16),
-              _StatsRow(alerts: yolo.alerts),
+              _StatsRow(alerts: alerts.alerts),
               const SizedBox(height: 16),
-              _DeviceStatusCard(svc: svc, yolo: yolo),
+              _DeviceStatusCard(svc: svc),
               const SizedBox(height: 12),
               if (svc.errorMessage != null) _ErrorBanner(svc: svc),
             ],
@@ -51,12 +51,12 @@ class _Greeting extends StatelessWidget {
           children: [
             Text(
               'Good ${_timeOfDay()},',
-              style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 13),
+              style: TextStyle(color: Colors.grey.shade500, fontSize: 13),
             ),
-            const Text(
+            Text(
               'StreetRadar',
               style: TextStyle(
-                color: Colors.white,
+                color: Colors.grey.shade900,
                 fontSize: 24,
                 fontWeight: FontWeight.bold,
               ),
@@ -87,14 +87,13 @@ class _ConnectButton extends StatelessWidget {
       return;
     }
     if (svc.connState != DeviceConnectionState.disconnected) return;
-
     await svc.connect();
   }
 
   @override
   Widget build(BuildContext context) {
-    final connecting =
-        svc.connState == DeviceConnectionState.connectingWs;
+    final connecting = svc.connState == DeviceConnectionState.scanning ||
+        svc.connState == DeviceConnectionState.connecting;
 
     return GestureDetector(
       onTap: connecting ? null : () => _onTap(context),
@@ -102,24 +101,30 @@ class _ConnectButton extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         decoration: BoxDecoration(
           color: svc.isConnected
-              ? const Color(0xFF1A3A1A)
+              ? Colors.green.shade50
               : connecting
-              ? const Color(0xFF1A2A3A)
-              : const Color(0xFF1565C0),
+              ? Colors.blue.shade50
+              : Colors.blue.shade700,
           borderRadius: BorderRadius.circular(20),
+          border: svc.isConnected
+              ? Border.all(color: Colors.green.shade300)
+              : null,
         ),
         child: connecting
-            ? const SizedBox(
+            ? SizedBox(
                 width: 14,
                 height: 14,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: Colors.white70,
+                  color: Colors.blue.shade700,
                 ),
               )
             : Text(
                 svc.isConnected ? 'Disconnect' : 'Connect',
-                style: const TextStyle(color: Colors.white, fontSize: 13),
+                style: TextStyle(
+                  color: svc.isConnected ? Colors.green.shade700 : Colors.white,
+                  fontSize: 13,
+                ),
               ),
       ),
     );
@@ -143,30 +148,33 @@ class _SafetyScoreCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final score = _score();
     final color = score >= 80
-        ? Colors.greenAccent
+        ? Colors.green
         : score >= 60
-        ? Colors.orangeAccent
-        : Colors.redAccent;
+        ? Colors.orange
+        : Colors.red;
 
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [color.withValues(alpha: 0.25), const Color(0xFF141B2D)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
+        color: Colors.white,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: color.withValues(alpha: 0.3)),
+        boxShadow: [
+          BoxShadow(
+            color: color.withValues(alpha: 0.06),
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ],
       ),
       child: Row(
         children: [
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
+              Text(
                 "Today's Safety Score",
-                style: TextStyle(color: Colors.white70, fontSize: 12),
+                style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
               ),
               const SizedBox(height: 6),
               Row(
@@ -181,9 +189,9 @@ class _SafetyScoreCard extends StatelessWidget {
                       height: 1,
                     ),
                   ),
-                  const Text(
+                  Text(
                     '/100',
-                    style: TextStyle(color: Colors.white54, fontSize: 16),
+                    style: TextStyle(color: Colors.grey.shade400, fontSize: 16),
                   ),
                 ],
               ),
@@ -214,19 +222,11 @@ class _StatsRow extends StatelessWidget {
 
     return Row(
       children: [
-        _StatChip(label: 'Alerts', value: '$total', color: Colors.white),
+        _StatChip(label: 'Alerts', value: '$total', color: Colors.grey.shade700),
         const SizedBox(width: 10),
-        _StatChip(
-          label: 'Critical',
-          value: '$critical',
-          color: Colors.redAccent,
-        ),
+        _StatChip(label: 'Critical', value: '$critical', color: Colors.red),
         const SizedBox(width: 10),
-        _StatChip(
-          label: 'Warnings',
-          value: '$warnings',
-          color: Colors.orangeAccent,
-        ),
+        _StatChip(label: 'Warnings', value: '$warnings', color: Colors.orange),
       ],
     );
   }
@@ -247,8 +247,9 @@ class _StatChip extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 12),
         decoration: BoxDecoration(
-          color: const Color(0xFF141B2D),
+          color: Colors.white,
           borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.grey.shade200),
         ),
         child: Column(
           children: [
@@ -263,7 +264,7 @@ class _StatChip extends StatelessWidget {
             const SizedBox(height: 2),
             Text(
               label,
-              style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 11),
+              style: TextStyle(color: Colors.grey.shade500, fontSize: 11),
             ),
           ],
         ),
@@ -275,31 +276,32 @@ class _StatChip extends StatelessWidget {
 // ---- Device status card ----------------------------------------------------
 class _DeviceStatusCard extends StatelessWidget {
   final Esp32Service svc;
-  final YoloController yolo;
-  const _DeviceStatusCard({required this.svc, required this.yolo});
+  const _DeviceStatusCard({required this.svc});
 
   @override
   Widget build(BuildContext context) {
     final connected = svc.isConnected;
     final stateLabel = switch (svc.connState) {
       DeviceConnectionState.disconnected => 'Disconnected',
-      DeviceConnectionState.connectingWs => 'Connecting…',
+      DeviceConnectionState.scanning => 'Scanning…',
+      DeviceConnectionState.connecting => 'Connecting…',
       DeviceConnectionState.connected => 'Connected',
     };
 
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFF141B2D),
+        color: Colors.white,
         borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.grey.shade200),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
+          Text(
             'Device Status',
             style: TextStyle(
-              color: Colors.white,
+              color: Colors.grey.shade900,
               fontSize: 15,
               fontWeight: FontWeight.w600,
             ),
@@ -312,13 +314,13 @@ class _DeviceStatusCard extends StatelessWidget {
                 height: 40,
                 decoration: BoxDecoration(
                   color: connected
-                      ? const Color(0xFF1A3A1A)
-                      : const Color(0xFF2A1A1A),
+                      ? Colors.green.shade50
+                      : Colors.red.shade50,
                   shape: BoxShape.circle,
                 ),
                 child: Icon(
                   Icons.sensors,
-                  color: connected ? Colors.greenAccent : Colors.redAccent,
+                  color: connected ? Colors.green : Colors.red,
                   size: 20,
                 ),
               ),
@@ -326,10 +328,10 @@ class _DeviceStatusCard extends StatelessWidget {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
+                  Text(
                     'StreetRadar XIAO',
                     style: TextStyle(
-                      color: Colors.white,
+                      color: Colors.grey.shade900,
                       fontWeight: FontWeight.w500,
                       fontSize: 14,
                     ),
@@ -338,8 +340,8 @@ class _DeviceStatusCard extends StatelessWidget {
                     stateLabel,
                     style: TextStyle(
                       color: connected
-                          ? Colors.greenAccent
-                          : Colors.blueGrey.shade400,
+                          ? Colors.green.shade700
+                          : Colors.grey.shade500,
                       fontSize: 12,
                     ),
                   ),
@@ -348,9 +350,9 @@ class _DeviceStatusCard extends StatelessWidget {
               const Spacer(),
               if (connected)
                 Text(
-                  'v1.0',
+                  'BLE',
                   style: TextStyle(
-                    color: Colors.blueGrey.shade400,
+                    color: Colors.grey.shade400,
                     fontSize: 12,
                   ),
                 ),
@@ -360,44 +362,14 @@ class _DeviceStatusCard extends StatelessWidget {
             const SizedBox(height: 12),
             Row(
               children: [
-                Icon(Icons.wifi, color: Colors.blueGrey.shade400, size: 14),
+                Icon(Icons.bluetooth, color: Colors.grey.shade500, size: 14),
                 const SizedBox(width: 6),
                 Text(
-                  'StreetRadar_AP  •  192.168.4.1',
-                  style: TextStyle(
-                    color: Colors.blueGrey.shade400,
-                    fontSize: 12,
-                  ),
+                  'Bluetooth connected',
+                  style: TextStyle(color: Colors.grey.shade500, fontSize: 12),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Icon(
-                  Icons.photo_camera,
-                  color: Colors.blueGrey.shade400,
-                  size: 14,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  yolo.isRunning
-                      ? 'ESP32 camera feed active'
-                      : 'Connect and open Detect to start vision',
-                  style: TextStyle(
-                    color: Colors.blueGrey.shade400,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ),
-            if (svc.deviceHealth != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                'Board: ${svc.deviceHealth!['board']}  |  Radar: ${svc.deviceHealth!['sensor']}',
-                style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 11),
-              ),
-            ],
           ],
         ],
       ),
@@ -415,18 +387,18 @@ class _ErrorBanner extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: const Color(0xFF3A1A1A),
+        color: Colors.red.shade50,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: Colors.redAccent.withValues(alpha: 0.5)),
+        border: Border.all(color: Colors.red.shade200),
       ),
       child: Row(
         children: [
-          const Icon(Icons.warning_amber, color: Colors.redAccent, size: 18),
+          Icon(Icons.warning_amber, color: Colors.red.shade700, size: 18),
           const SizedBox(width: 8),
           Expanded(
             child: Text(
               svc.errorMessage!,
-              style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+              style: TextStyle(color: Colors.red.shade700, fontSize: 12),
             ),
           ),
         ],

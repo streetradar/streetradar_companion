@@ -4,19 +4,19 @@ menu "StreetRadar Configuration"
         prompt "Radar sensor model"
         default STREETRADAR_SENSOR_LD2410C
         help
-            Select the HLK radar module connected to UART2.
+            Select the HLK radar module connected to UART1.
 
         config STREETRADAR_SENSOR_LD2410C
-            bool "HLK-LD2410C (9 gates × 0.75 m, 256000 baud)"
+            bool "HLK-LD2410C (5 rear gates x 0.75 m, 256000 baud)"
             help
-                Standard engineering-mode sensor. Outputs separate
-                moving and stationary gate energies.
+                Standard engineering-mode sensor with reduced gate count
+                for rear-only vehicle detection.
 
         config STREETRADAR_SENSOR_LD2420
-            bool "HLK-LD2420 (16 gates × 0.7 m, 115200 baud)"
+            bool "HLK-LD2420 (8 rear gates x 0.7 m, 115200 baud)"
             help
-                Newer sensor with longer range. Outputs a single set
-                of gate energies and a combined presence state.
+                Newer sensor with longer range. Reduced gate count
+                for rear-only vehicle detection.
 
     endchoice
 
@@ -25,21 +25,11 @@ menu "StreetRadar Configuration"
         default 43
         help
             Default XIAO ESP32S3 Sense UART TX pin for the external radar module.
-            The camera occupies GPIOs 10-18, 38-40, 47, and 48, so the previous
-            ESP32 defaults (16/17) are no longer available.
 
     config STREETRADAR_RADAR_RX_PIN
         int "Radar UART RX GPIO"
         default 44
         help
             Default XIAO ESP32S3 Sense UART RX pin for the external radar module.
-
-    config STREETRADAR_CAMERA_JPEG_QUALITY
-        int "Camera JPEG quality"
-        range 10 30
-        default 14
-        help
-            Lower numbers are higher quality and larger frames. The default is a
-            balanced setting for Wi-Fi transfer plus mobile-side inference.
 
 endmenu
