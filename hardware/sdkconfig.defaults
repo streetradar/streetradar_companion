@@ -1,9 +1,6 @@
 # StreetRadar sdkconfig defaults
 # After editing this file run:  idf.py reconfigure && idf.py build
 
-# Enable the power-management subsystem so esp_pm_configure() takes effect.
-# This allows the CPU to scale between min_freq_mhz and max_freq_mhz.
-CONFIG_PM_ENABLE=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
@@ -14,8 +11,10 @@ CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
 
-# Enable WebSocket support in the HTTP server.
-CONFIG_HTTPD_WS_SUPPORT=y
+# Bluetooth (Bluedroid with BLE 4.2 legacy advertising API)
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
 
 # Default sensor: LD2410C.  Change to CONFIG_STREETRADAR_SENSOR_LD2420=y for the LD2420.
 CONFIG_STREETRADAR_SENSOR_LD2410C=y

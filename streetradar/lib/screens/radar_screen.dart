@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/radar_data.dart';
 import '../services/esp32_service.dart';
-import '../widgets/radar_painter.dart';
 
 class RadarScreen extends StatelessWidget {
   const RadarScreen({super.key});
@@ -13,20 +12,17 @@ class RadarScreen extends StatelessWidget {
     final data = svc.latestData;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0D1117),
+      backgroundColor: Colors.grey.shade50,
       body: SafeArea(
         child: CustomScrollView(
           slivers: [
             SliverToBoxAdapter(child: _Header(svc: svc)),
-            SliverToBoxAdapter(
-              child: _RadarCanvas(data: data, sensitivity: svc.sensitivity),
-            ),
-            SliverToBoxAdapter(child: _NearbyList(data: data)),
+            SliverToBoxAdapter(child: _RearProximityCard(data: data)),
             SliverToBoxAdapter(
               child: _SectionLabel(label: 'Range Profile'),
             ),
             SliverToBoxAdapter(child: _GateEnergyChart(data: data)),
-            SliverToBoxAdapter(child: _SensitivityBar(svc: svc)),
+            SliverToBoxAdapter(child: _NearbyList(data: data)),
             const SliverToBoxAdapter(child: SizedBox(height: 16)),
           ],
         ),
@@ -47,10 +43,10 @@ class _Header extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
       child: Row(
         children: [
-          const Text(
-            'Live Radar',
+          Text(
+            'Rear Radar',
             style: TextStyle(
-              color: Colors.white,
+              color: Colors.grey.shade900,
               fontSize: 22,
               fontWeight: FontWeight.bold,
             ),
@@ -60,8 +56,8 @@ class _Header extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
             decoration: BoxDecoration(
               color: isActive
-                  ? const Color(0xFF1A3A1A)
-                  : const Color(0xFF3A1A1A),
+                  ? Colors.green.shade50
+                  : Colors.red.shade50,
               borderRadius: BorderRadius.circular(20),
             ),
             child: Row(
@@ -70,7 +66,7 @@ class _Header extends StatelessWidget {
                   width: 7,
                   height: 7,
                   decoration: BoxDecoration(
-                    color: isActive ? Colors.greenAccent : Colors.redAccent,
+                    color: isActive ? Colors.green : Colors.red,
                     shape: BoxShape.circle,
                   ),
                 ),
@@ -78,7 +74,7 @@ class _Header extends StatelessWidget {
                 Text(
                   isActive ? 'Active' : 'Offline',
                   style: TextStyle(
-                    color: isActive ? Colors.greenAccent : Colors.redAccent,
+                    color: isActive ? Colors.green.shade700 : Colors.red.shade700,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
                   ),
@@ -92,25 +88,104 @@ class _Header extends StatelessWidget {
   }
 }
 
-// ---- Radar canvas ----------------------------------------------------------
-class _RadarCanvas extends StatelessWidget {
+// ---- Rear proximity card ---------------------------------------------------
+// Big, prominent distance display — the primary car-centric view.
+class _RearProximityCard extends StatelessWidget {
   final RadarData? data;
-  final int sensitivity;
-  const _RadarCanvas({required this.data, required this.sensitivity});
+  const _RearProximityCard({required this.data});
 
   @override
   Widget build(BuildContext context) {
-    // Gate energy threshold: scale from 5 (sensitive) to 50 (insensitive)
-    final energyThreshold = (5 + (100 - sensitivity) * 45 ~/ 100);
+    final hasTarget = data != null &&
+        (data!.targetState == TargetState.moving ||
+         data!.targetState == TargetState.both);
+
+    final distM = hasTarget ? data!.movingDistCm / 100.0 : 0.0;
+    final energy = hasTarget ? data!.movingEnergy : 0;
+
+    final Color statusColor;
+    final String statusLabel;
+    final IconData statusIcon;
+
+    if (!hasTarget || distM == 0) {
+      statusColor = Colors.green;
+      statusLabel = 'Clear';
+      statusIcon = Icons.check_circle;
+    } else if (distM < 3.0) {
+      statusColor = Colors.red;
+      statusLabel = 'Too Close';
+      statusIcon = Icons.warning;
+    } else if (distM < 6.0) {
+      statusColor = Colors.orange;
+      statusLabel = 'Approaching';
+      statusIcon = Icons.info;
+    } else {
+      statusColor = Colors.green;
+      statusLabel = 'Safe Distance';
+      statusIcon = Icons.check_circle;
+    }
+
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: AspectRatio(
-        aspectRatio: 1,
-        child: CustomPaint(
-          painter: RadarPainter(
-            data: data,
-            sensitivityThreshold: energyThreshold,
-          ),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      child: Container(
+        padding: const EdgeInsets.all(24),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: statusColor.withValues(alpha: 0.3), width: 2),
+          boxShadow: [
+            BoxShadow(
+              color: statusColor.withValues(alpha: 0.08),
+              blurRadius: 12,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: Column(
+          children: [
+            Icon(statusIcon, color: statusColor, size: 36),
+            const SizedBox(height: 8),
+            Text(
+              statusLabel,
+              style: TextStyle(
+                color: statusColor,
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              hasTarget ? distM.toStringAsFixed(1) : '—',
+              style: TextStyle(
+                color: Colors.grey.shade900,
+                fontSize: 64,
+                fontWeight: FontWeight.bold,
+                height: 1,
+              ),
+            ),
+            Text(
+              'meters behind',
+              style: TextStyle(color: Colors.grey.shade500, fontSize: 14),
+            ),
+            if (hasTarget && energy > 0) ...[
+              const SizedBox(height: 12),
+              SizedBox(
+                width: 120,
+                child: LinearProgressIndicator(
+                  value: energy / 100.0,
+                  backgroundColor: statusColor.withValues(alpha: 0.15),
+                  color: statusColor,
+                  minHeight: 6,
+                  borderRadius: BorderRadius.circular(3),
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Signal strength: $energy%',
+                style: TextStyle(color: Colors.grey.shade500, fontSize: 11),
+              ),
+            ],
+          ],
         ),
       ),
     );
@@ -126,10 +201,10 @@ class _NearbyList extends StatelessWidget {
   Widget build(BuildContext context) {
     if (data == null || data!.targetState == TargetState.none) {
       return Padding(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(16),
         child: Text(
-          'No objects detected',
-          style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 13),
+          'No objects detected in range',
+          style: TextStyle(color: Colors.grey.shade500, fontSize: 13),
         ),
       );
     }
@@ -138,7 +213,7 @@ class _NearbyList extends StatelessWidget {
     if (data!.movingDistCm > 0) {
       items.add(
         _ObjectItem(
-          label: 'Moving Object',
+          label: 'Moving Vehicle',
           distM: data!.movingDistCm / 100.0,
           energy: data!.movingEnergy,
           isMoving: true,
@@ -159,12 +234,12 @@ class _NearbyList extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Padding(
-          padding: EdgeInsets.fromLTRB(16, 4, 0, 4),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 0, 4),
           child: Text(
-            'Nearby Objects',
+            'Detected Objects',
             style: TextStyle(
-              color: Colors.white,
+              color: Colors.grey.shade800,
               fontSize: 14,
               fontWeight: FontWeight.w600,
             ),
@@ -195,18 +270,19 @@ class _ObjectRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = item.isMoving ? Colors.redAccent : Colors.blueAccent;
+    final color = item.isMoving ? Colors.red.shade600 : Colors.blue.shade600;
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFF141B2D),
+        color: Colors.white,
         borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.grey.shade200),
       ),
       child: Row(
         children: [
           Icon(
-            item.isMoving ? Icons.directions_run : Icons.radio_button_on,
+            item.isMoving ? Icons.directions_car : Icons.circle,
             color: color,
             size: 20,
           ),
@@ -214,7 +290,7 @@ class _ObjectRow extends StatelessWidget {
           Expanded(
             child: Text(
               item.label,
-              style: const TextStyle(color: Colors.white, fontSize: 13),
+              style: TextStyle(color: Colors.grey.shade800, fontSize: 13),
             ),
           ),
           Text(
@@ -226,14 +302,14 @@ class _ObjectRow extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 10),
-          // Energy bar
           SizedBox(
             width: 50,
             child: LinearProgressIndicator(
               value: item.energy / 100.0,
-              backgroundColor: color.withValues(alpha: 0.2),
+              backgroundColor: color.withValues(alpha: 0.15),
               color: color,
               minHeight: 4,
+              borderRadius: BorderRadius.circular(2),
             ),
           ),
         ],
@@ -253,8 +329,8 @@ class _SectionLabel extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
       child: Text(
         label,
-        style: const TextStyle(
-          color: Colors.white,
+        style: TextStyle(
+          color: Colors.grey.shade800,
           fontSize: 14,
           fontWeight: FontWeight.w600,
         ),
@@ -264,9 +340,6 @@ class _SectionLabel extends StatelessWidget {
 }
 
 // ---- Gate energy bar chart -------------------------------------------------
-// Displays the raw per-gate energy profile from the mmWave sensor.
-// Each gate represents ~0.75 m (LD2410C) or ~0.70 m (LD2420).
-// Red bars = moving energy, blue bars = stationary energy, stacked side-by-side.
 class _GateEnergyChart extends StatelessWidget {
   final RadarData? data;
   const _GateEnergyChart({required this.data});
@@ -277,19 +350,18 @@ class _GateEnergyChart extends StatelessWidget {
       margin: const EdgeInsets.symmetric(horizontal: 12),
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
       decoration: BoxDecoration(
-        color: const Color(0xFF0A0F1E),
+        color: Colors.white,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF1E2D4A)),
+        border: Border.all(color: Colors.grey.shade200),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Legend
           Row(
             children: [
-              _LegendDot(color: const Color(0xFFE53935), label: 'Moving'),
+              _LegendDot(color: Colors.red.shade400, label: 'Moving'),
               const SizedBox(width: 16),
-              _LegendDot(color: const Color(0xFF1565C0), label: 'Static'),
+              _LegendDot(color: Colors.blue.shade400, label: 'Static'),
             ],
           ),
           const SizedBox(height: 10),
@@ -299,10 +371,7 @@ class _GateEnergyChart extends StatelessWidget {
                 ? Center(
                     child: Text(
                       'Awaiting radar data…',
-                      style: TextStyle(
-                        color: Colors.blueGrey.shade500,
-                        fontSize: 12,
-                      ),
+                      style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
                     ),
                   )
                 : CustomPaint(
@@ -311,23 +380,15 @@ class _GateEnergyChart extends StatelessWidget {
                   ),
           ),
           const SizedBox(height: 4),
-          // X-axis label
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
+              Text('0 m', style: TextStyle(color: Colors.grey.shade400, fontSize: 9)),
+              Text('← Distance behind →',
+                  style: TextStyle(color: Colors.grey.shade400, fontSize: 9)),
               Text(
-                '0 m',
-                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 9),
-              ),
-              Text(
-                '← Distance from sensor →',
-                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 9),
-              ),
-              Text(
-                data != null
-                    ? '${data!.maxRangeM.toStringAsFixed(1)} m'
-                    : '— m',
-                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 9),
+                data != null ? '${data!.maxRangeM.toStringAsFixed(1)} m' : '— m',
+                style: TextStyle(color: Colors.grey.shade400, fontSize: 9),
               ),
             ],
           ),
@@ -352,10 +413,7 @@ class _LegendDot extends StatelessWidget {
           decoration: BoxDecoration(color: color, shape: BoxShape.circle),
         ),
         const SizedBox(width: 5),
-        Text(
-          label,
-          style: TextStyle(color: Colors.blueGrey.shade400, fontSize: 11),
-        ),
+        Text(label, style: TextStyle(color: Colors.grey.shade500, fontSize: 11)),
       ],
     );
   }
@@ -374,13 +432,10 @@ class _GateBarPainter extends CustomPainter {
     const topPad = 4.0;
     final chartH = size.height - topPad;
 
-    final movPaint = Paint()..color = const Color(0xFFE53935);
-    final staPaint = Paint()..color = const Color(0xFF1565C0);
     final gridPaint = Paint()
-      ..color = const Color(0xFF1E2D4A)
+      ..color = Colors.grey.shade200
       ..strokeWidth = 0.5;
 
-    // Horizontal grid lines at 25%, 50%, 75%, 100%
     for (final pct in [0.25, 0.5, 0.75, 1.0]) {
       final y = topPad + chartH * (1 - pct);
       canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
@@ -391,30 +446,18 @@ class _GateBarPainter extends CustomPainter {
       final staE = data.staticGates[g].clamp(0, 100) / 100.0;
       final groupX = g * barGroupWidth;
 
-      // Moving bar (left of pair)
       final movH = movE * chartH;
       if (movH > 0) {
         canvas.drawRRect(
           RRect.fromRectAndCorners(
-            Rect.fromLTWH(
-              groupX + gap,
-              topPad + chartH - movH,
-              barWidth,
-              movH,
-            ),
+            Rect.fromLTWH(groupX + gap, topPad + chartH - movH, barWidth, movH),
             topLeft: const Radius.circular(2),
             topRight: const Radius.circular(2),
           ),
-          movPaint
-            ..color = Color.lerp(
-              const Color(0xFF5C1010),
-              const Color(0xFFFF5252),
-              movE,
-            )!,
+          Paint()..color = Color.lerp(Colors.red.shade100, Colors.red.shade600, movE)!,
         );
       }
 
-      // Static bar (right of pair)
       final staH = staE * chartH;
       if (staH > 0) {
         canvas.drawRRect(
@@ -428,26 +471,17 @@ class _GateBarPainter extends CustomPainter {
             topLeft: const Radius.circular(2),
             topRight: const Radius.circular(2),
           ),
-          staPaint
-            ..color = Color.lerp(
-              const Color(0xFF0D1A3A),
-              const Color(0xFF42A5F5),
-              staE,
-            )!,
+          Paint()..color = Color.lerp(Colors.blue.shade50, Colors.blue.shade400, staE)!,
         );
       }
 
-      // Gate distance tick label (every other gate)
       if (g % 2 == 0) {
         final distM = (g + 1) * data.gateWidthM;
         final label = distM.toStringAsFixed(1);
         final tp = TextPainter(
           text: TextSpan(
             text: label,
-            style: TextStyle(
-              color: Colors.blueGrey.shade600,
-              fontSize: 8,
-            ),
+            style: TextStyle(color: Colors.grey.shade400, fontSize: 8),
           ),
           textDirection: TextDirection.ltr,
         )..layout();
@@ -461,86 +495,4 @@ class _GateBarPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_GateBarPainter old) => old.data != data;
-}
-
-// ---- Sensitivity control ---------------------------------------------------
-// Uses local state so the knob tracks the finger immediately,
-// but only sends the command to the sensor on release (onChangeEnd)
-// to avoid hammering the httpd task with blocking UART config sequences.
-class _SensitivityBar extends StatefulWidget {
-  final Esp32Service svc;
-  const _SensitivityBar({required this.svc});
-
-  @override
-  State<_SensitivityBar> createState() => _SensitivityBarState();
-}
-
-class _SensitivityBarState extends State<_SensitivityBar> {
-  double? _dragging;
-
-  @override
-  Widget build(BuildContext context) {
-    final committed = widget.svc.sensitivity.toDouble();
-    final display = _dragging ?? committed;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Text(
-                'Radar Sensitivity',
-                style: TextStyle(color: Colors.white70, fontSize: 13),
-              ),
-              const Spacer(),
-              Text(
-                '${display.round()}%',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 13,
-                ),
-              ),
-            ],
-          ),
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              activeTrackColor: Colors.blueAccent,
-              inactiveTrackColor: const Color(0xFF1E2D4A),
-              thumbColor: Colors.white,
-              overlayColor: Colors.blueAccent.withValues(alpha: 0.2),
-              trackHeight: 4,
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 8),
-            ),
-            child: Slider(
-              value: display,
-              min: 0,
-              max: 100,
-              divisions: 20,
-              onChanged: (v) => setState(() => _dragging = v),
-              onChangeEnd: (v) {
-                setState(() => _dragging = null);
-                widget.svc.setSensitivity(v.round());
-              },
-            ),
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                'Less sensitive',
-                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 10),
-              ),
-              Text(
-                'More sensitive',
-                style: TextStyle(color: Colors.blueGrey.shade500, fontSize: 10),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
 }

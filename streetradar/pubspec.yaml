@@ -1,5 +1,5 @@
 name: streetradar
-description: "Cyclist safety radar companion app."
+description: "Car rear-proximity radar companion app."
 publish_to: "none"
 version: 1.0.0+1
 
@@ -10,13 +10,11 @@ dependencies:
   flutter:
     sdk: flutter
   cupertino_icons: ^1.0.8
-  # WebSocket pipe to the ESP32
-  web_socket_channel: ^3.0.1
+  # BLE connection to the ESP32
+  flutter_blue_plus: ^1.35.0
   # Simple state management
   provider: ^6.1.2
   path_provider: ^2.1.5
-  ultralytics_yolo: ^0.3.0
-  flutter_onnxruntime: ^1.7.1
 
 dev_dependencies:
   flutter_test:
@@ -25,6 +23,3 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-  assets:
-    - assets/yolo/model16.tflite
-    - assets/depth/depth_student_mobilenetv2.onnx

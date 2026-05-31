@@ -4,11 +4,10 @@ import 'package:provider/provider.dart';
 import 'package:streetradar/models/radar_data.dart';
 
 import 'screens/home_screen.dart';
-import 'screens/detection_screen.dart';
 import 'screens/alerts_screen.dart';
 import 'screens/radar_screen.dart';
 import 'services/esp32_service.dart';
-import 'services/yolo_controller.dart';
+import 'services/alert_controller.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -17,10 +16,10 @@ void main() {
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => Esp32Service()),
-        ChangeNotifierProxyProvider<Esp32Service, YoloController>(
-          create: (_) => YoloController(),
+        ChangeNotifierProxyProvider<Esp32Service, AlertController>(
+          create: (_) => AlertController(),
           update: (_, esp32, controller) {
-            controller ??= YoloController();
+            controller ??= AlertController();
             controller.attachDevice(esp32);
             return controller;
           },
@@ -40,10 +39,12 @@ class StreetRadarApp extends StatelessWidget {
       title: 'StreetRadar',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorScheme: ColorScheme.dark(
-          primary: Colors.blueAccent,
-          surface: const Color(0xFF141B2D),
+        colorScheme: ColorScheme.light(
+          primary: Colors.blue.shade700,
+          surface: Colors.grey.shade50,
+          onSurface: Colors.grey.shade900,
         ),
+        scaffoldBackgroundColor: Colors.grey.shade50,
         useMaterial3: true,
         fontFamily: 'sans-serif',
       ),
@@ -64,23 +65,21 @@ class _ShellState extends State<_Shell> {
 
   static const _screens = [
     HomeScreen(),
-    DetectionScreen(),
     AlertsScreen(),
     RadarScreen(),
   ];
 
   @override
   Widget build(BuildContext context) {
-    // Show alert badge on the Alerts tab
-    final alertCount = context.select<YoloController, int>(
+    final alertCount = context.select<AlertController, int>(
       (s) => s.alerts.where((a) => a.severity == AlertSeverity.critical).length,
     );
 
     return Scaffold(
       body: IndexedStack(index: _index, children: _screens),
       bottomNavigationBar: NavigationBar(
-        backgroundColor: const Color(0xFF0A0F1E),
-        indicatorColor: Colors.blueAccent.withValues(alpha: 0.25),
+        backgroundColor: Colors.white,
+        indicatorColor: Colors.blue.shade100,
         selectedIndex: _index,
         onDestinationSelected: (i) => setState(() => _index = i),
         labelBehavior: NavigationDestinationLabelBehavior.onlyShowSelected,
@@ -89,11 +88,6 @@ class _ShellState extends State<_Shell> {
             icon: Icon(Icons.home_outlined),
             selectedIcon: Icon(Icons.home),
             label: 'Home',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.videocam_outlined),
-            selectedIcon: Icon(Icons.videocam),
-            label: 'Detect',
           ),
           NavigationDestination(
             icon: Badge(

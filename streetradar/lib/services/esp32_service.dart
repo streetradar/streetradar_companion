@@ -1,154 +1,174 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
-import 'package:web_socket_channel/web_socket_channel.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import '../models/radar_data.dart';
 
 enum DeviceConnectionState {
   disconnected,
-  connectingWs,
+  scanning,
+  connecting,
   connected,
 }
 
 class Esp32Service extends ChangeNotifier {
-  static const String ssid = 'StreetRadar_AP';
-  static const String host = '192.168.4.1';
-  static final Uri _wsUri = Uri.parse('ws://$host/ws');
-  static final Uri _captureUri = Uri.parse('http://$host/capture.jpg');
-  static final Uri _healthUri = Uri.parse('http://$host/health');
+  static const String deviceName = 'StreetRadar';
 
-  final HttpClient _httpClient = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 4);
+  // BLE UUIDs — must match the ESP32 firmware
+  static final Guid serviceUuid = Guid('f0debc9a-7856-3412-f0de-bc9a78563412');
+  static final Guid radarCharUuid = Guid('89674523-01ef-cdab-8967-452301efcdab');
 
   DeviceConnectionState _connState = DeviceConnectionState.disconnected;
   RadarData? _latestData;
-  int _sensitivity = 50;
   String? _errorMessage;
-  Map<String, dynamic>? _deviceHealth;
 
-  WebSocketChannel? _channel;
-  StreamSubscription<dynamic>? _sub;
-  Timer? _reconnectTimer;
-  int _reconnectAttempts = 0;
-  static const _maxReconnectAttempts = 5;
+  BluetoothDevice? _device;
+  StreamSubscription<List<int>>? _notifySub;
+  StreamSubscription<BluetoothConnectionState>? _connSub;
 
   DeviceConnectionState get connState => _connState;
   RadarData? get latestData => _latestData;
-  int get sensitivity => _sensitivity;
   String? get errorMessage => _errorMessage;
-  Map<String, dynamic>? get deviceHealth => _deviceHealth;
-
   bool get isConnected => _connState == DeviceConnectionState.connected;
 
   Future<void> connect() async {
-    if (_connState != DeviceConnectionState.disconnected) {
-      return;
-    }
+    if (_connState != DeviceConnectionState.disconnected) return;
 
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
-    _reconnectAttempts = 0;
     _setError(null);
-
-    // Try to open WebSocket directly.  The user must already be connected
-    // to the StreetRadar_AP Wi-Fi network (manually or via system settings).
-    _setState(DeviceConnectionState.connectingWs);
+    _setState(DeviceConnectionState.scanning);
 
     try {
-      _channel = WebSocketChannel.connect(_wsUri);
-      await _channel!.ready;
-    } catch (e) {
-      _cleanupWs();
-      _setState(DeviceConnectionState.disconnected);
-      _setError(
-        'Could not connect to $ssid. '
-        'Make sure your phone is connected to the "$ssid" Wi-Fi network '
-        'and the device is powered on.',
+      if (await FlutterBluePlus.isSupported == false) {
+        _setError('Bluetooth is not supported on this device.');
+        _setState(DeviceConnectionState.disconnected);
+        return;
+      }
+
+      final adapterState = await FlutterBluePlus.adapterState.first;
+      if (adapterState != BluetoothAdapterState.on) {
+        _setError('Please enable Bluetooth to connect to StreetRadar.');
+        _setState(DeviceConnectionState.disconnected);
+        return;
+      }
+
+      // Disconnect any existing system-level connection to the device
+      await _clearExistingBond();
+
+      // Stop any ongoing scan
+      if (FlutterBluePlus.isScanningNow) {
+        await FlutterBluePlus.stopScan();
+      }
+
+      // Scan for the StreetRadar device
+      BluetoothDevice? found;
+      final scanSub = FlutterBluePlus.onScanResults.listen((results) {
+        for (final r in results) {
+          if (r.advertisementData.advName == deviceName) {
+            found = r.device;
+            break;
+          }
+        }
+      });
+
+      await FlutterBluePlus.startScan(
+        timeout: const Duration(seconds: 8),
+        withServices: [serviceUuid],
       );
-      return;
+
+      await FlutterBluePlus.stopScan();
+      await scanSub.cancel();
+
+      if (found == null) {
+        _setError(
+          'Could not find "$deviceName" device. '
+          'Make sure the device is powered on and nearby.',
+        );
+        _setState(DeviceConnectionState.disconnected);
+        return;
+      }
+
+      _device = found;
+      _setState(DeviceConnectionState.connecting);
+
+      // Connect directly — no auto-reconnect, no system bonding
+      await _device!.connect(
+        timeout: const Duration(seconds: 10),
+        autoConnect: false,
+      );
+
+      // Listen for disconnection before discovering services
+      _connSub = _device!.connectionState.listen((state) {
+        if (state == BluetoothConnectionState.disconnected) {
+          _handleDisconnect();
+        }
+      });
+
+      // Discover services
+      final services = await _device!.discoverServices();
+
+      BluetoothCharacteristic? radarChar;
+      for (final svc in services) {
+        if (svc.uuid == serviceUuid) {
+          for (final chr in svc.characteristics) {
+            if (chr.uuid == radarCharUuid) {
+              radarChar = chr;
+              break;
+            }
+          }
+          break;
+        }
+      }
+
+      if (radarChar == null) {
+        _setError('Connected but radar service not found on device.');
+        await _device!.disconnect();
+        _setState(DeviceConnectionState.disconnected);
+        return;
+      }
+
+      // Subscribe to radar notifications
+      await radarChar.setNotifyValue(true);
+      _notifySub = radarChar.onValueReceived.listen(_onRadarData);
+
+      _setState(DeviceConnectionState.connected);
+    } catch (e) {
+      _setError('Connection failed: $e');
+      _cleanupConnection();
+      _setState(DeviceConnectionState.disconnected);
     }
-
-    _sub = _channel!.stream.listen(
-      _onMessage,
-      onError: (_) => _handleWsClose(),
-      onDone: _handleWsClose,
-    );
-
-    _setState(DeviceConnectionState.connected);
-    _sendSensitivity(_sensitivity);
-    unawaited(refreshHealth());
   }
 
   Future<void> disconnect() async {
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
-    _reconnectAttempts = 0;
-    _cleanupWs();
-    _deviceHealth = null;
+    _cleanupConnection();
+    try {
+      await _device?.disconnect();
+    } catch (_) {}
+    _device = null;
     _setState(DeviceConnectionState.disconnected);
   }
 
-  void setSensitivity(int level) {
-    _sensitivity = level.clamp(0, 100);
-    if (isConnected) {
-      _sendSensitivity(_sensitivity);
-    }
-    notifyListeners();
-  }
-
-  Future<Uint8List> fetchCapture() async {
-    if (!isConnected) {
-      throw StateError('ESP32 is not connected');
-    }
-
-    final request = await _httpClient.getUrl(_captureUri);
-    request.headers.set(HttpHeaders.acceptHeader, 'image/jpeg');
-    final response = await request.close();
-    if (response.statusCode != HttpStatus.ok) {
-      throw HttpException(
-        'Capture request failed with ${response.statusCode}',
-        uri: _captureUri,
-      );
-    }
-
-    final builder = BytesBuilder(copy: false);
-    await for (final chunk in response) {
-      builder.add(chunk);
-    }
-    return builder.takeBytes();
-  }
-
-  Future<void> refreshHealth() async {
-    if (!isConnected) {
-      return;
-    }
-
+  /// Clear any bond created by connecting through system Bluetooth settings.
+  /// This prevents the "remove bond" error when the app connects directly.
+  Future<void> _clearExistingBond() async {
     try {
-      final request = await _httpClient.getUrl(_healthUri);
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      final response = await request.close();
-      if (response.statusCode != HttpStatus.ok) {
-        return;
-      }
-      final body = await utf8.decoder.bind(response).join();
-      final json = jsonDecode(body);
-      if (json is Map<String, dynamic>) {
-        _deviceHealth = json;
-        notifyListeners();
+      // On Android, remove any existing bond for previously seen devices
+      if (Platform.isAndroid) {
+        final connectedDevices = FlutterBluePlus.connectedDevices;
+        for (final d in connectedDevices) {
+          if (d.platformName == deviceName) {
+            await d.disconnect();
+          }
+        }
       }
     } catch (_) {}
   }
 
-  void _onMessage(dynamic raw) {
-    if (raw is! String) {
-      return;
-    }
-
+  void _onRadarData(List<int> bytes) {
     try {
+      final raw = utf8.decode(bytes);
       final Map<String, dynamic> json = jsonDecode(raw);
       if (json['t'] == 'r') {
         _latestData = RadarData.fromJson(json);
@@ -157,62 +177,18 @@ class Esp32Service extends ChangeNotifier {
     } catch (_) {}
   }
 
-  void _sendSensitivity(int level) {
-    _channel?.sink.add('{"t":"s","v":$level}');
+  void _handleDisconnect() {
+    _cleanupConnection();
+    _device = null;
+    _setState(DeviceConnectionState.disconnected);
+    _setError('Connection lost. Tap Connect to retry.');
   }
 
-  void _handleWsClose() {
-    _cleanupWs();
-
-    if (_reconnectAttempts < _maxReconnectAttempts) {
-      _reconnectAttempts++;
-      _setState(DeviceConnectionState.connectingWs);
-      _setError(
-        'Connection lost. Reconnecting... ($_reconnectAttempts/$_maxReconnectAttempts)',
-      );
-      _reconnectTimer = Timer(const Duration(seconds: 2), _reconnectWsOnly);
-    } else {
-      _reconnectAttempts = 0;
-      _deviceHealth = null;
-      _setState(DeviceConnectionState.disconnected);
-      _setError(
-        'Connection lost after $_maxReconnectAttempts attempts. Tap Connect to retry.',
-      );
-    }
-  }
-
-  Future<void> _reconnectWsOnly() async {
-    _reconnectTimer = null;
-    if (_connState == DeviceConnectionState.disconnected) {
-      return;
-    }
-
-    try {
-      _channel = WebSocketChannel.connect(_wsUri);
-      await _channel!.ready;
-    } catch (_) {
-      _handleWsClose();
-      return;
-    }
-
-    _sub = _channel!.stream.listen(
-      _onMessage,
-      onError: (_) => _handleWsClose(),
-      onDone: _handleWsClose,
-    );
-
-    _reconnectAttempts = 0;
-    _setError(null);
-    _setState(DeviceConnectionState.connected);
-    _sendSensitivity(_sensitivity);
-    unawaited(refreshHealth());
-  }
-
-  void _cleanupWs() {
-    _sub?.cancel();
-    _channel?.sink.close();
-    _sub = null;
-    _channel = null;
+  void _cleanupConnection() {
+    _notifySub?.cancel();
+    _notifySub = null;
+    _connSub?.cancel();
+    _connSub = null;
   }
 
   void _setState(DeviceConnectionState state) {
@@ -227,9 +203,7 @@ class Esp32Service extends ChangeNotifier {
 
   @override
   void dispose() {
-    _reconnectTimer?.cancel();
-    _cleanupWs();
-    _httpClient.close(force: true);
+    _cleanupConnection();
     super.dispose();
   }
 }
