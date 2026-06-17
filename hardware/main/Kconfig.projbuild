@@ -24,12 +24,12 @@ menu "StreetRadar Configuration"
         int "Radar UART TX GPIO"
         default 43
         help
-            Default XIAO ESP32S3 Sense UART TX pin for the external radar module.
+            XIAO ESP32S3 D6 (UART0_TX). Wire to LD2410 RX.
 
     config STREETRADAR_RADAR_RX_PIN
         int "Radar UART RX GPIO"
         default 44
         help
-            Default XIAO ESP32S3 Sense UART RX pin for the external radar module.
+            XIAO ESP32S3 D7 (UART0_RX). Wire to LD2410 TX.
 
 endmenu
