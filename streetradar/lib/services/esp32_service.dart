@@ -17,27 +17,35 @@ enum DeviceConnectionState {
 class Esp32Service extends ChangeNotifier {
   static const String deviceName = 'StreetRadar';
 
-  // BLE UUIDs — must match the ESP32 firmware
-  static final Guid serviceUuid = Guid('f0debc9a-7856-3412-f0de-bc9a78563412');
-  static final Guid radarCharUuid = Guid('89674523-01ef-cdab-8967-452301efcdab');
-
   DeviceConnectionState _connState = DeviceConnectionState.disconnected;
   RadarData? _latestData;
   String? _errorMessage;
 
   BluetoothDevice? _device;
+  bool _teardownInProgress = false;
+  final StringBuffer _jsonBuffer = StringBuffer();
   StreamSubscription<List<int>>? _notifySub;
   StreamSubscription<BluetoothConnectionState>? _connSub;
+  StreamSubscription<BluetoothBondState>? _bondSub;
+  StreamSubscription<List<ScanResult>>? _scanSub;
+
+  /// Devices discovered during the current scan.
+  final List<BluetoothDevice> _scannedDevices = [];
 
   DeviceConnectionState get connState => _connState;
   RadarData? get latestData => _latestData;
   String? get errorMessage => _errorMessage;
   bool get isConnected => _connState == DeviceConnectionState.connected;
+  List<BluetoothDevice> get scannedDevices => List.unmodifiable(_scannedDevices);
 
-  Future<void> connect() async {
-    if (_connState != DeviceConnectionState.disconnected) return;
+  /// Start scanning for StreetRadar devices. Discovered devices are added to
+  /// [scannedDevices] and shown in the UI; the user then taps Connect on one.
+  Future<void> startScan() async {
+    if (_connState == DeviceConnectionState.scanning) return;
 
     _setError(null);
+    _cleanupConnection();
+    _scannedDevices.clear();
     _setState(DeviceConnectionState.scanning);
 
     try {
@@ -47,148 +55,258 @@ class Esp32Service extends ChangeNotifier {
         return;
       }
 
-      final adapterState = await FlutterBluePlus.adapterState.first;
+      final adapterState = await FlutterBluePlus.adapterState
+          .where((s) => s == BluetoothAdapterState.on)
+          .first;
       if (adapterState != BluetoothAdapterState.on) {
         _setError('Please enable Bluetooth to connect to StreetRadar.');
         _setState(DeviceConnectionState.disconnected);
         return;
       }
 
-      // Disconnect any existing system-level connection to the device
-      await _clearExistingBond();
-
-      // Stop any ongoing scan
       if (FlutterBluePlus.isScanningNow) {
         await FlutterBluePlus.stopScan();
       }
 
-      // Scan for the StreetRadar device
-      BluetoothDevice? found;
-      final scanSub = FlutterBluePlus.onScanResults.listen((results) {
+      _scanSub = FlutterBluePlus.onScanResults.listen((results) {
         for (final r in results) {
-          if (r.advertisementData.advName == deviceName) {
-            found = r.device;
-            break;
+          final name = r.advertisementData.advName.isNotEmpty
+              ? r.advertisementData.advName
+              : r.device.platformName;
+          if (kDebugMode) {
+            debugPrint('BLE scan: "$name" ${r.device.remoteId}');
+          }
+          if (name == deviceName && !_scannedDevices.contains(r.device)) {
+            _scannedDevices.add(r.device);
+            notifyListeners();
           }
         }
       });
+      FlutterBluePlus.cancelWhenScanComplete(_scanSub!);
 
       await FlutterBluePlus.startScan(
-        timeout: const Duration(seconds: 8),
-        withServices: [serviceUuid],
-      );
-
-      await FlutterBluePlus.stopScan();
-      await scanSub.cancel();
-
-      if (found == null) {
-        _setError(
-          'Could not find "$deviceName" device. '
-          'Make sure the device is powered on and nearby.',
-        );
-        _setState(DeviceConnectionState.disconnected);
-        return;
-      }
-
-      _device = found;
-      _setState(DeviceConnectionState.connecting);
-
-      // Connect directly — no auto-reconnect, no system bonding
-      await _device!.connect(
+        withNames: [deviceName],
         timeout: const Duration(seconds: 10),
-        autoConnect: false,
       );
 
-      // Listen for disconnection before discovering services
-      _connSub = _device!.connectionState.listen((state) {
-        if (state == BluetoothConnectionState.disconnected) {
+      // When the timeout expires the scan stops automatically. Return to the
+      // disconnected state so the user can retry, but keep the list visible.
+      if (_connState == DeviceConnectionState.scanning) {
+        _setState(DeviceConnectionState.disconnected);
+      }
+    } catch (e) {
+      _setError('Scan failed: $e');
+      _setState(DeviceConnectionState.disconnected);
+    }
+  }
+
+  Future<void> stopScan() async {
+    try {
+      await _scanSub?.cancel();
+      _scanSub = null;
+      if (FlutterBluePlus.isScanningNow) {
+        await FlutterBluePlus.stopScan();
+      }
+    } catch (_) {}
+    if (_connState == DeviceConnectionState.scanning) {
+      _setState(DeviceConnectionState.disconnected);
+    }
+  }
+
+  /// Connect to a specific device selected from the scan list.
+  Future<void> connectToDevice(BluetoothDevice device) async {
+    if (_connState != DeviceConnectionState.scanning &&
+        _connState != DeviceConnectionState.disconnected) {
+      return;
+    }
+
+    await stopScan();
+    _setError(null);
+    _setState(DeviceConnectionState.connecting);
+    _device = device;
+
+    // Use a local reference so an asynchronous disconnection callback cannot
+    // invalidate _device while this method is still running.
+    final dev = _device!;
+
+    try {
+      _connSub = dev.connectionState.listen((state) {
+        if (state == BluetoothConnectionState.disconnected && !_teardownInProgress) {
           _handleDisconnect();
         }
       });
+      dev.cancelWhenDisconnected(_connSub!, delayed: true, next: true);
 
-      // Discover services
-      final services = await _device!.discoverServices();
+      _bondSub = dev.bondState.listen((state) {
+        if (kDebugMode) {
+          debugPrint('StreetRadar bond state: $state');
+        }
+      });
+      dev.cancelWhenDisconnected(_bondSub!);
 
-      BluetoothCharacteristic? radarChar;
-      for (final svc in services) {
-        if (svc.uuid == serviceUuid) {
+      await dev.connect(
+        timeout: const Duration(seconds: 15),
+        autoConnect: false,
+        mtu: Platform.isAndroid ? 512 : null,
+      );
+
+      await dev.connectionState
+          .where((s) => s == BluetoothConnectionState.connected)
+          .first
+          .timeout(const Duration(seconds: 15));
+
+      // Notifications are capped at MTU-3 (20 bytes until exchange completes).
+      try {
+        await dev.mtu
+            .where((m) => m > 23)
+            .first
+            .timeout(const Duration(seconds: 5));
+      } catch (_) {}
+      if (kDebugMode) {
+        debugPrint('BLE MTU: ${dev.mtuNow}');
+      }
+
+      if (_connState != DeviceConnectionState.connecting) return;
+
+      final services = await dev.discoverServices();
+      if (kDebugMode) {
+        for (final svc in services) {
+          debugPrint('BLE service ${svc.uuid}');
           for (final chr in svc.characteristics) {
-            if (chr.uuid == radarCharUuid) {
-              radarChar = chr;
-              break;
-            }
+            debugPrint('  char ${chr.uuid} notify=${chr.properties.notify}');
           }
-          break;
         }
       }
 
+      final radarChar = _findRadarCharacteristic(services);
+
       if (radarChar == null) {
         _setError('Connected but radar service not found on device.');
-        await _device!.disconnect();
-        _setState(DeviceConnectionState.disconnected);
+        await _teardownDevice(dev);
         return;
       }
 
-      // Subscribe to radar notifications
-      await radarChar.setNotifyValue(true);
+      if (kDebugMode) {
+        debugPrint('Radar notify char: ${radarChar.uuid}');
+      }
+
       _notifySub = radarChar.onValueReceived.listen(_onRadarData);
+      dev.cancelWhenDisconnected(_notifySub!);
+      await radarChar.setNotifyValue(true);
+
+      try {
+        final initial = await radarChar.read();
+        if (initial.isNotEmpty) _onRadarData(initial);
+      } catch (e) {
+        if (kDebugMode) debugPrint('Initial radar read failed: $e');
+      }
 
       _setState(DeviceConnectionState.connected);
     } catch (e) {
       _setError('Connection failed: $e');
+      await _teardownDevice(dev);
+    }
+  }
+
+  /// Custom radar service is the only non-standard (non-1800/1801) service with
+  /// a notify characteristic. Do not match 128-bit UUID strings — Android
+  /// reports them in reversed byte order vs our canonical Guid constants.
+  BluetoothCharacteristic? _findRadarCharacteristic(
+    List<BluetoothService> services,
+  ) {
+    for (final svc in services) {
+      final short = svc.uuid.str.toLowerCase();
+      if (short == '1800' || short == '1801') continue;
+
+      for (final chr in svc.characteristics) {
+        if (chr.properties.notify) {
+          return chr;
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<void> _teardownDevice(BluetoothDevice dev) async {
+    _teardownInProgress = true;
+    _cleanupConnection();
+    try {
+      await dev.disconnect();
+    } catch (_) {}
+    _teardownInProgress = false;
+    _device = null;
+    _setState(DeviceConnectionState.disconnected);
+  }
+
+  void _cleanupConnection() {
+    _jsonBuffer.clear();
+    _notifySub?.cancel();
+    _notifySub = null;
+    _connSub?.cancel();
+    _connSub = null;
+    _bondSub?.cancel();
+    _bondSub = null;
+    _scanSub?.cancel();
+    _scanSub = null;
+  }
+
+  Future<void> disconnect() async {
+    final dev = _device;
+    if (dev != null) {
+      await _teardownDevice(dev);
+    } else {
       _cleanupConnection();
       _setState(DeviceConnectionState.disconnected);
     }
   }
 
-  Future<void> disconnect() async {
-    _cleanupConnection();
-    try {
-      await _device?.disconnect();
-    } catch (_) {}
-    _device = null;
-    _setState(DeviceConnectionState.disconnected);
-  }
-
-  /// Clear any bond created by connecting through system Bluetooth settings.
-  /// This prevents the "remove bond" error when the app connects directly.
-  Future<void> _clearExistingBond() async {
-    try {
-      // On Android, remove any existing bond for previously seen devices
-      if (Platform.isAndroid) {
-        final connectedDevices = FlutterBluePlus.connectedDevices;
-        for (final d in connectedDevices) {
-          if (d.platformName == deviceName) {
-            await d.disconnect();
-          }
-        }
-      }
-    } catch (_) {}
-  }
-
   void _onRadarData(List<int> bytes) {
+    if (bytes.isEmpty) return;
     try {
-      final raw = utf8.decode(bytes);
-      final Map<String, dynamic> json = jsonDecode(raw);
+      _jsonBuffer.write(utf8.decode(bytes));
+      final buf = _jsonBuffer.toString();
+      final end = buf.lastIndexOf('}');
+      if (end < 0) return;
+
+      final start = buf.indexOf('{');
+      if (start < 0 || end <= start) {
+        _jsonBuffer.clear();
+        return;
+      }
+
+      final raw = buf.substring(start, end + 1);
+      _jsonBuffer.clear();
+      // Keep any bytes after this JSON object for the next packet.
+      if (end + 1 < buf.length) {
+        _jsonBuffer.write(buf.substring(end + 1));
+      }
+
+      if (kDebugMode) {
+        debugPrint('Radar RX: $raw');
+      }
+      final Map<String, dynamic> json =
+          jsonDecode(raw) as Map<String, dynamic>;
       if (json['t'] == 'r') {
         _latestData = RadarData.fromJson(json);
         notifyListeners();
       }
-    } catch (_) {}
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('Radar parse error: $e (${bytes.length} bytes)');
+      }
+      // Drop a corrupted partial buffer so the next notify can resync.
+      if (!_jsonBuffer.toString().contains('{')) {
+        _jsonBuffer.clear();
+      }
+    }
   }
 
   void _handleDisconnect() {
+    if (_connState != DeviceConnectionState.connected) return;
     _cleanupConnection();
     _device = null;
     _setState(DeviceConnectionState.disconnected);
     _setError('Connection lost. Tap Connect to retry.');
-  }
-
-  void _cleanupConnection() {
-    _notifySub?.cancel();
-    _notifySub = null;
-    _connSub?.cancel();
-    _connSub = null;
   }
 
   void _setState(DeviceConnectionState state) {
@@ -204,6 +322,7 @@ class Esp32Service extends ChangeNotifier {
   @override
   void dispose() {
     _cleanupConnection();
+    _scannedDevices.clear();
     super.dispose();
   }
 }

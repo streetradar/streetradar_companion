@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:provider/provider.dart';
 
 import '../models/radar_data.dart';
@@ -86,23 +87,28 @@ class _ConnectButton extends StatelessWidget {
       await svc.disconnect();
       return;
     }
+    if (svc.connState == DeviceConnectionState.scanning) {
+      await svc.stopScan();
+      return;
+    }
     if (svc.connState != DeviceConnectionState.disconnected) return;
-    await svc.connect();
+    await svc.startScan();
   }
 
   @override
   Widget build(BuildContext context) {
-    final connecting = svc.connState == DeviceConnectionState.scanning ||
-        svc.connState == DeviceConnectionState.connecting;
+    final scanning = svc.connState == DeviceConnectionState.scanning;
+    final connecting = svc.connState == DeviceConnectionState.connecting;
+    final busy = scanning || connecting;
 
     return GestureDetector(
-      onTap: connecting ? null : () => _onTap(context),
+      onTap: () => _onTap(context),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         decoration: BoxDecoration(
           color: svc.isConnected
               ? Colors.green.shade50
-              : connecting
+              : busy
               ? Colors.blue.shade50
               : Colors.blue.shade700,
           borderRadius: BorderRadius.circular(20),
@@ -110,7 +116,7 @@ class _ConnectButton extends StatelessWidget {
               ? Border.all(color: Colors.green.shade300)
               : null,
         ),
-        child: connecting
+        child: busy
             ? SizedBox(
                 width: 14,
                 height: 14,
@@ -120,7 +126,7 @@ class _ConnectButton extends StatelessWidget {
                 ),
               )
             : Text(
-                svc.isConnected ? 'Disconnect' : 'Connect',
+                svc.isConnected ? 'Disconnect' : 'Scan',
                 style: TextStyle(
                   color: svc.isConnected ? Colors.green.shade700 : Colors.white,
                   fontSize: 13,
@@ -222,7 +228,11 @@ class _StatsRow extends StatelessWidget {
 
     return Row(
       children: [
-        _StatChip(label: 'Alerts', value: '$total', color: Colors.grey.shade700),
+        _StatChip(
+          label: 'Alerts',
+          value: '$total',
+          color: Colors.grey.shade700,
+        ),
         const SizedBox(width: 10),
         _StatChip(label: 'Critical', value: '$critical', color: Colors.red),
         const SizedBox(width: 10),
@@ -313,9 +323,7 @@ class _DeviceStatusCard extends StatelessWidget {
                 width: 40,
                 height: 40,
                 decoration: BoxDecoration(
-                  color: connected
-                      ? Colors.green.shade50
-                      : Colors.red.shade50,
+                  color: connected ? Colors.green.shade50 : Colors.red.shade50,
                   shape: BoxShape.circle,
                 ),
                 child: Icon(
@@ -351,10 +359,7 @@ class _DeviceStatusCard extends StatelessWidget {
               if (connected)
                 Text(
                   'BLE',
-                  style: TextStyle(
-                    color: Colors.grey.shade400,
-                    fontSize: 12,
-                  ),
+                  style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
                 ),
             ],
           ),
@@ -371,6 +376,152 @@ class _DeviceStatusCard extends StatelessWidget {
               ],
             ),
           ],
+          if (!connected) _DeviceList(svc: svc),
+        ],
+      ),
+    );
+  }
+}
+
+// ---- Device list -----------------------------------------------------------
+class _DeviceList extends StatelessWidget {
+  final Esp32Service svc;
+  const _DeviceList({required this.svc});
+
+  @override
+  Widget build(BuildContext context) {
+    final devices = svc.scannedDevices;
+    final scanning = svc.connState == DeviceConnectionState.scanning;
+
+    if (!scanning && devices.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 12),
+        child: Text(
+          'Tap Scan to find nearby StreetRadar devices.',
+          style: TextStyle(color: Colors.grey.shade500, fontSize: 12),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 16),
+        Text(
+          scanning ? 'Nearby devices' : 'Found devices',
+          style: TextStyle(
+            color: Colors.grey.shade700,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (scanning && devices.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.blue.shade700,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Searching…',
+                  style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        ...devices.map((d) => _DeviceRow(device: d, svc: svc)),
+      ],
+    );
+  }
+}
+
+class _DeviceRow extends StatelessWidget {
+  final BluetoothDevice device;
+  final Esp32Service svc;
+  const _DeviceRow({required this.device, required this.svc});
+
+  String get _uuid => device.remoteId.str;
+
+  @override
+  Widget build(BuildContext context) {
+    final connecting =
+        svc.connState == DeviceConnectionState.connecting &&
+        svc.scannedDevices.contains(device);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.grey.shade50,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.grey.shade200),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.bluetooth, color: Colors.blue.shade400, size: 20),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  device.platformName.isNotEmpty
+                      ? device.platformName
+                      : Esp32Service.deviceName,
+                  style: TextStyle(
+                    color: Colors.grey.shade900,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'MAC: $_uuid',
+                  style: TextStyle(
+                    color: Colors.grey.shade500,
+                    fontSize: 10,
+                    fontFamily: 'monospace',
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+          ),
+          GestureDetector(
+            onTap: connecting ? null : () => svc.connectToDevice(device),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              decoration: BoxDecoration(
+                color: connecting ? Colors.blue.shade50 : Colors.blue.shade700,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: connecting
+                  ? SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.blue.shade700,
+                      ),
+                    )
+                  : Text(
+                      'Connect',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+            ),
+          ),
         ],
       ),
     );
