@@ -29,17 +29,23 @@ class RadarData {
   });
 
   factory RadarData.fromJson(Map<String, dynamic> json) {
-    final stateVal = (json['state'] as int? ?? 0).clamp(0, 3);
-    final gn = json['gn'] as int? ?? 9;
+    final stateVal = (json['state'] as num? ?? 0).toInt().clamp(0, 3);
+    final gn = (json['gn'] as num? ?? 5).toInt();
+    List<int> gateList(String key, int count) {
+      final raw = json[key];
+      if (raw is! List) return List.filled(count, 0);
+      return raw.map((e) => (e as num).toInt()).toList();
+    }
+
     return RadarData(
       gateCount: gn,
-      movingGates: List<int>.from(json['mg'] as List),
-      staticGates: List<int>.from(json['sg'] as List),
+      movingGates: gateList('mg', gn),
+      staticGates: gateList('sg', gn),
       targetState: TargetState.values[stateVal],
-      movingDistCm: json['md'] as int? ?? 0,
-      movingEnergy: json['me'] as int? ?? 0,
-      staticDistCm: json['sd'] as int? ?? 0,
-      staticEnergy: json['se'] as int? ?? 0,
+      movingDistCm: (json['md'] as num?)?.toInt() ?? 0,
+      movingEnergy: (json['me'] as num?)?.toInt() ?? 0,
+      staticDistCm: (json['sd'] as num?)?.toInt() ?? 0,
+      staticEnergy: (json['se'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -53,7 +59,30 @@ class RadarData {
   double get nearestDistanceM {
     if (movingDistCm > 0) return movingDistCm / 100.0;
     if (staticDistCm > 0) return staticDistCm / 100.0;
-    return 0;
+    final gateDist = _distanceFromGates(movingGates);
+    if (gateDist > 0) return gateDist;
+    return _distanceFromGates(staticGates);
+  }
+
+  /// True when the sensor reports any energy above the noise floor.
+  bool get hasDetection =>
+      nearestDistanceM > 0 ||
+      movingEnergy > 0 ||
+      staticEnergy > 0 ||
+      movingGates.any((e) => e > 5) ||
+      staticGates.any((e) => e > 5);
+
+  double _distanceFromGates(List<int> gates) {
+    var bestGate = -1;
+    var bestEnergy = 0;
+    for (var g = 0; g < gates.length; g++) {
+      if (gates[g] > bestEnergy) {
+        bestEnergy = gates[g];
+        bestGate = g;
+      }
+    }
+    if (bestGate < 0 || bestEnergy <= 5) return 0;
+    return (bestGate + 0.5) * gateWidthM;
   }
 
   bool get hasMovingTarget =>
