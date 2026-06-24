@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "nvs_flash.h"
 
 // NimBLE
@@ -57,6 +58,8 @@ static const char *TAG = "StreetRadar";
 // ============================================================================
 #define BLE_DEVICE_NAME      "StreetRadar"
 #define BLE_MAX_PAYLOAD      256
+// Request 185-byte ATT MTU -> 182-byte payload, comfortably fits JSON (~120 B)
+#define BLE_PREFERRED_MTU    185
 
 static const ble_uuid128_t g_svc_uuid =
     BLE_UUID128_INIT(0x9a,0xbc,0xde,0xf0, 0x56,0x78, 0x12,0x34,
@@ -77,36 +80,129 @@ static const uint8_t LD2410_CMD_ENTER_CONF[] = {
     0xFD,0xFC,0xFB,0xFA, 0x04,0x00, 0xFF,0x00,0x01,0x00, 0x04,0x03,0x02,0x01};
 static const uint8_t LD2410_CMD_EXIT_CONF[] = {
     0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0xFE,0x00,                0x04,0x03,0x02,0x01};
-static const uint8_t LD2410_CMD_DISABLE_ENG[] = {
-    0xFD,0xFC,0xFB,0xFA, 0x04,0x00, 0x62,0x00, 0x00,0x00,       0x04,0x03,0x02,0x01};
 
-#define LD2410_BAS_LEN   23
-#define LD2410_BAS_TAIL  19
+// FIX #5: Engineering mode enable command is 0x62, not 0x64.
+static const uint8_t LD2410_CMD_ENABLE_ENG[] = {
+    0xFD,0xFC,0xFB,0xFA, 0x02,0x00, 0x62,0x00, 0x04,0x03,0x02,0x01};
 
+#define LD2410_BAS_DATA_LEN    13   // documented basic frame data length
+#define LD2410_BAS_FRAME_LEN   23   // 4 hdr + 2 len + 13 data + 4 tlr
+#define LD2410_BAS_FOOTER_OFF  19   // = 4 + 2 + 13
+#define LD2410_ENG_HW_GATES    9
+#define LD2410_ENG_GATE_OFFSET 17
+
+// FIX #6: Gate JSON helpers expand to SENSOR_GATE_COUNT entries at compile
+// time so adding more gates doesn't silently de-sync the format string.
+#if SENSOR_GATE_COUNT == 5
+  #define GATE_FMT_5(arr) (arr)[0],(arr)[1],(arr)[2],(arr)[3],(arr)[4]
+  #define GATE_JSON_FMT   "[%u,%u,%u,%u,%u]"
+#elif SENSOR_GATE_COUNT == 8
+  #define GATE_FMT_5(arr) (arr)[0],(arr)[1],(arr)[2],(arr)[3],(arr)[4], \
+                          (arr)[5],(arr)[6],(arr)[7]
+  #define GATE_JSON_FMT   "[%u,%u,%u,%u,%u,%u,%u,%u]"
+#else
+  #error "Add a GATE_JSON_FMT case for this SENSOR_GATE_COUNT"
+#endif
 
 typedef struct {
-    uint8_t state;
+    uint8_t  state;
     uint16_t moving_dist_cm;
-    uint8_t moving_energy;
+    uint8_t  moving_energy;
     uint16_t static_dist_cm;
-    uint8_t static_energy;
-    uint8_t moving_gates[SENSOR_GATE_COUNT];
-    uint8_t static_gates[SENSOR_GATE_COUNT];
-    int64_t updated_us;
+    uint8_t  static_energy;
+    uint8_t  moving_gates[SENSOR_GATE_COUNT];
+    uint8_t  static_gates[SENSOR_GATE_COUNT];
+    int64_t  updated_us;
 } radar_snapshot_t;
 
-static uint16_t g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t g_conn_handle      = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t g_radar_val_handle = 0;
-static uint16_t g_att_mtu = 23;
-static bool g_notify_subscribed = false;
-static radar_snapshot_t g_radar = {0};
-static uint8_t g_own_addr_type;
+static uint16_t g_att_mtu          = 23;
+static bool     g_notify_subscribed = false;
+static uint8_t  g_own_addr_type;
 
-static int gap_event_cb(struct ble_gap_event *event, void *arg);
+// FIX #3 + #6: Shared snapshot protected by a mutex; both tasks use it safely.
+static SemaphoreHandle_t g_radar_mutex = NULL;
+static radar_snapshot_t  g_radar       = {0};
+
+// FIX #3: Pending notify event dispatched onto the NimBLE host event queue.
+static struct ble_npl_event g_notify_event;
+static char                 g_notify_json[BLE_MAX_PAYLOAD];
+static size_t               g_notify_json_len = 0;
+static SemaphoreHandle_t    g_notify_mutex    = NULL;
+
+static int  gap_event_cb(struct ble_gap_event *event, void *arg);
 static void ble_advertise(void);
-static void ble_notify_radar(const char *json, size_t len);
-static int radar_format_json(char *buf, size_t buf_len);
 
+// ============================================================================
+// JSON formatter — caller must hold g_radar_mutex
+// ============================================================================
+static int radar_format_json_locked(char *buf, size_t buf_len,
+                                    const radar_snapshot_t *s)
+{
+    return snprintf(
+        buf, buf_len,
+        "{\"t\":\"r\",\"gn\":%d,"
+        "\"mg\":" GATE_JSON_FMT ","
+        "\"sg\":" GATE_JSON_FMT ","
+        "\"state\":%u,\"md\":%u,\"me\":%u,\"sd\":%u,\"se\":%u}",
+        SENSOR_GATE_COUNT,
+        GATE_FMT_5(s->moving_gates),
+        GATE_FMT_5(s->static_gates),
+        s->state, s->moving_dist_cm, s->moving_energy,
+        s->static_dist_cm, s->static_energy);
+}
+
+// ============================================================================
+// FIX #3: Notify callback — runs on the NimBLE host task via event queue
+// ============================================================================
+static void notify_event_cb(struct ble_npl_event *ev)
+{
+    if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+        !g_notify_subscribed ||
+        g_radar_val_handle == 0) {
+        return;
+    }
+
+    xSemaphoreTake(g_notify_mutex, portMAX_DELAY);
+    size_t len = g_notify_json_len;
+    char   buf[BLE_MAX_PAYLOAD];
+    memcpy(buf, g_notify_json, len);
+    xSemaphoreGive(g_notify_mutex);
+
+    if (len == 0) return;
+
+    const uint16_t max_pdu = (g_att_mtu > 3) ? (g_att_mtu - 3) : 20;
+    if (len > max_pdu) {
+        ESP_LOGW(TAG, "notify skipped: len=%u max_pdu=%u mtu=%u — "
+                 "MTU exchange not complete yet",
+                 (unsigned)len, max_pdu, g_att_mtu);
+        return;
+    }
+
+    struct os_mbuf *om = ble_hs_mbuf_from_flat((const uint8_t *)buf, (uint16_t)len);
+    if (om == NULL) return;
+
+    int rc = ble_gatts_notify_custom(g_conn_handle, g_radar_val_handle, om);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "notify failed: rc=%d len=%u", rc, (unsigned)len);
+    }
+}
+
+// Enqueue a notify from any task — safe to call from non-NimBLE tasks.
+static void ble_notify_radar_async(const char *json, size_t len)
+{
+    if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || !g_notify_subscribed) return;
+    if (len == 0 || len >= BLE_MAX_PAYLOAD) return;
+
+    xSemaphoreTake(g_notify_mutex, portMAX_DELAY);
+    memcpy(g_notify_json, json, len);
+    g_notify_json_len = len;
+    xSemaphoreGive(g_notify_mutex);
+
+    // ble_npl_eventq_put is safe from any thread.
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &g_notify_event);
+}
 
 // ============================================================================
 // GATT access callback
@@ -116,10 +212,10 @@ static int radar_char_access(uint16_t conn_handle, uint16_t attr_handle,
 {
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         char buf[BLE_MAX_PAYLOAD];
-        int n = snprintf(buf, sizeof(buf),
-                         "{\"t\":\"r\",\"state\":%u,\"md\":%u,\"sd\":%u}",
-                         g_radar.state, g_radar.moving_dist_cm,
-                         g_radar.static_dist_cm);
+        int n;
+        xSemaphoreTake(g_radar_mutex, portMAX_DELAY);
+        n = radar_format_json_locked(buf, sizeof(buf), &g_radar);
+        xSemaphoreGive(g_radar_mutex);
         int rc = os_mbuf_append(ctxt->om, buf, n);
         return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
@@ -131,9 +227,9 @@ static int radar_char_access(uint16_t conn_handle, uint16_t attr_handle,
 // ============================================================================
 static const struct ble_gatt_chr_def g_radar_chrs[] = {
     {
-        .uuid = &g_char_uuid.u,
-        .access_cb = radar_char_access,
-        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+        .uuid       = &g_char_uuid.u,
+        .access_cb  = radar_char_access,
+        .flags      = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
         .val_handle = &g_radar_val_handle,
     },
     { 0 }
@@ -141,8 +237,8 @@ static const struct ble_gatt_chr_def g_radar_chrs[] = {
 
 static const struct ble_gatt_svc_def g_radar_svcs[] = {
     {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = &g_svc_uuid.u,
+        .type            = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid            = &g_svc_uuid.u,
         .characteristics = (struct ble_gatt_chr_def *)g_radar_chrs,
     },
     { 0 }
@@ -155,8 +251,7 @@ static void gatt_register_cb(struct ble_gatt_register_ctxt *ctxt, void *arg)
 {
     switch (ctxt->op) {
     case BLE_GATT_REGISTER_OP_SVC:
-        ESP_LOGI(TAG, "GATT service registered, handle=%d",
-                 ctxt->svc.handle);
+        ESP_LOGI(TAG, "GATT service registered, handle=%d", ctxt->svc.handle);
         break;
     case BLE_GATT_REGISTER_OP_CHR:
         ESP_LOGI(TAG, "GATT char registered, def_handle=%d val_handle=%d",
@@ -179,14 +274,18 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
                  event->connect.status);
         if (event->connect.status == 0) {
             g_conn_handle = event->connect.conn_handle;
+            // FIX #2: Initiate MTU exchange immediately after connect so
+            // notifications are not silently dropped while MTU is still 23.
+            ble_att_set_preferred_mtu(BLE_PREFERRED_MTU);
+            ble_gattc_exchange_mtu(g_conn_handle, NULL, NULL);
         }
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "BLE disconnect; reason=%d", event->disconnect.reason);
-        g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        g_conn_handle       = BLE_HS_CONN_HANDLE_NONE;
         g_notify_subscribed = false;
-        g_att_mtu = 23;
+        g_att_mtu           = 23;
         ble_advertise();
         return 0;
 
@@ -203,8 +302,22 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             g_notify_subscribed = (event->subscribe.cur_notify != 0);
             if (g_notify_subscribed) {
                 char buf[BLE_MAX_PAYLOAD];
-                int n = radar_format_json(buf, sizeof(buf));
-                ble_notify_radar(buf, (size_t)n);
+                int  n;
+                xSemaphoreTake(g_radar_mutex, portMAX_DELAY);
+                n = radar_format_json_locked(buf, sizeof(buf), &g_radar);
+                xSemaphoreGive(g_radar_mutex);
+                // We are already on the NimBLE host task here, send directly.
+                if (n > 0 && (size_t)n < BLE_MAX_PAYLOAD) {
+                    const uint16_t max_pdu = (g_att_mtu > 3) ? (g_att_mtu - 3) : 20;
+                    if ((size_t)n <= max_pdu) {
+                        struct os_mbuf *om = ble_hs_mbuf_from_flat(
+                            (const uint8_t *)buf, (uint16_t)n);
+                        if (om) {
+                            ble_gatts_notify_custom(g_conn_handle,
+                                                    g_radar_val_handle, om);
+                        }
+                    }
+                }
             }
         }
         return 0;
@@ -233,50 +346,8 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 }
 
 // ============================================================================
-// BLE send radar notification
+// Periodic BLE notify task — enqueues to NimBLE host task (FIX #3)
 // ============================================================================
-static int radar_format_json(char *buf, size_t buf_len)
-{
-    return snprintf(
-        buf, buf_len,
-        "{\"t\":\"r\",\"gn\":%d,"
-        "\"mg\":[%u,%u,%u,%u,%u],"
-        "\"sg\":[%u,%u,%u,%u,%u],"
-        "\"state\":%u,\"md\":%u,\"me\":%u,\"sd\":%u,\"se\":%u}",
-        SENSOR_GATE_COUNT,
-        g_radar.moving_gates[0], g_radar.moving_gates[1],
-        g_radar.moving_gates[2], g_radar.moving_gates[3],
-        g_radar.moving_gates[4],
-        g_radar.static_gates[0], g_radar.static_gates[1],
-        g_radar.static_gates[2], g_radar.static_gates[3],
-        g_radar.static_gates[4],
-        g_radar.state, g_radar.moving_dist_cm, g_radar.moving_energy,
-        g_radar.static_dist_cm, g_radar.static_energy);
-}
-
-static void ble_notify_radar(const char *json, size_t len)
-{
-    if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE ||
-        !g_notify_subscribed ||
-        g_radar_val_handle == 0 ||
-        len == 0) {
-        return;
-    }
-    const uint16_t max_pdu = (g_att_mtu > 3) ? (g_att_mtu - 3) : 20;
-    if (len > max_pdu) {
-        ESP_LOGW(TAG, "notify skipped: len=%u max_pdu=%u mtu=%u",
-                 (unsigned)len, max_pdu, g_att_mtu);
-        return;
-    }
-    struct os_mbuf *om = ble_hs_mbuf_from_flat((const uint8_t *)json, (uint16_t)len);
-    if (om == NULL) return;
-    int rc = ble_gatts_notify_custom(g_conn_handle, g_radar_val_handle, om);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "notify failed: rc=%d len=%u", rc, (unsigned)len);
-    }
-}
-
-// Push latest snapshot periodically so the app gets data even between UART frames.
 static void radar_ble_task(void *arg)
 {
     char json[BLE_MAX_PAYLOAD];
@@ -287,8 +358,14 @@ static void radar_ble_task(void *arg)
             continue;
         }
 
-        int n = radar_format_json(json, sizeof(json));
-        ble_notify_radar(json, (size_t)n);
+        int n;
+        xSemaphoreTake(g_radar_mutex, portMAX_DELAY);
+        n = radar_format_json_locked(json, sizeof(json), &g_radar);
+        xSemaphoreGive(g_radar_mutex);
+
+        if (n > 0) {
+            ble_notify_radar_async(json, (size_t)n);
+        }
     }
 }
 
@@ -298,15 +375,14 @@ static void radar_ble_task(void *arg)
 static void ble_advertise(void)
 {
     struct ble_gap_adv_params adv_params;
-    struct ble_hs_adv_fields fields;
-    struct ble_hs_adv_fields rsp_fields;
+    struct ble_hs_adv_fields  fields;
+    struct ble_hs_adv_fields  rsp_fields;
     int rc;
 
-    // Advertising packet: flags + 128-bit service UUID (21 bytes; must fit in 31)
     memset(&fields, 0, sizeof(fields));
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.uuids128 = (ble_uuid128_t *)&g_svc_uuid;
-    fields.num_uuids128 = 1;
+    fields.flags              = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids128           = (ble_uuid128_t *)&g_svc_uuid;
+    fields.num_uuids128       = 1;
     fields.uuids128_is_complete = 1;
     rc = ble_gap_adv_set_fields(&fields);
     if (rc != 0) {
@@ -314,13 +390,12 @@ static void ble_advertise(void)
         return;
     }
 
-    // Scan response: device name (+ tx power)
     memset(&rsp_fields, 0, sizeof(rsp_fields));
-    rsp_fields.name = (uint8_t *)BLE_DEVICE_NAME;
-    rsp_fields.name_len = strlen(BLE_DEVICE_NAME);
-    rsp_fields.name_is_complete = 1;
+    rsp_fields.name              = (uint8_t *)BLE_DEVICE_NAME;
+    rsp_fields.name_len          = strlen(BLE_DEVICE_NAME);
+    rsp_fields.name_is_complete  = 1;
     rsp_fields.tx_pwr_lvl_is_present = 1;
-    rsp_fields.tx_pwr_lvl = BLE_HS_ADV_TX_PWR_LVL_AUTO;
+    rsp_fields.tx_pwr_lvl        = BLE_HS_ADV_TX_PWR_LVL_AUTO;
     rc = ble_gap_adv_rsp_set_fields(&rsp_fields);
     if (rc != 0) {
         ESP_LOGE(TAG, "adv rsp set fields failed: %d", rc);
@@ -340,7 +415,7 @@ static void ble_advertise(void)
 }
 
 // ============================================================================
-// GATT server init (must run before the NimBLE host task starts)
+// GATT server init
 // ============================================================================
 static int radar_gatt_init(void)
 {
@@ -352,14 +427,10 @@ static int radar_gatt_init(void)
     ble_svc_gatt_init();
 
     rc = ble_gatts_count_cfg(g_radar_svcs);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
 
     rc = ble_gatts_add_svcs(g_radar_svcs);
-    if (rc != 0) {
-        return rc;
-    }
+    if (rc != 0) return rc;
 
     return 0;
 }
@@ -370,6 +441,10 @@ static int radar_gatt_init(void)
 static void ble_on_sync(void)
 {
     int rc;
+
+    // FIX #2: Set preferred MTU before advertising so the stack is ready
+    // to negotiate it immediately when a central initiates an exchange.
+    ble_att_set_preferred_mtu(BLE_PREFERRED_MTU);
 
     rc = ble_hs_util_ensure_addr(0);
     if (rc != 0) {
@@ -417,11 +492,11 @@ static void send_cmd(const uint8_t *cmd, size_t len)
 static void radar_uart_init(void)
 {
     uart_config_t cfg = {
-        .baud_rate = SENSOR_BAUD,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .baud_rate  = SENSOR_BAUD,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
 
@@ -441,133 +516,216 @@ static void radar_uart_init(void)
 }
 
 // ============================================================================
-// LD2410C - basic mode, max sensitivity
+// LD2410C sensor init — FIX #5: use 0x62 for engineering mode enable
 // ============================================================================
 static void sensor_init(void)
 {
-    // Threshold 5 = highest sensitivity (range 0-100, lower = more sensitive).
     const uint8_t thr = 5;
+    // Sensitivity command (0x64 = set thresholds, per datasheet §3.3)
     uint8_t sens_cmd[] = {
         0xFD,0xFC,0xFB,0xFA,
         0x14,0x00,
-        0x64,0x00,
-        0xFF,0xFF,0x00,0x00,
-        thr, 0x00,0x00,0x00,
-        thr, 0x00,0x00,0x00,
+        0x64,0x00,            // command word: set sensitivity
+        0xFF,0xFF,0x00,0x00,  // gate index 0xFF = all gates
+        thr, 0x00,0x00,0x00,  // moving threshold
+        thr, 0x00,0x00,0x00,  // static threshold
         0x04,0x03,0x02,0x01,
     };
 
-    ESP_LOGI(TAG, "Configuring LD2410C: basic mode, max sensitivity (thr=%u)", thr);
+    ESP_LOGI(TAG, "Configuring LD2410C: engineering mode, max sensitivity (thr=%u)", thr);
     send_cmd(LD2410_CMD_ENTER_CONF, sizeof(LD2410_CMD_ENTER_CONF));
-    send_cmd(LD2410_CMD_DISABLE_ENG, sizeof(LD2410_CMD_DISABLE_ENG));
     send_cmd(sens_cmd, sizeof(sens_cmd));
+    // FIX #5: Enable engineering mode (0x62) before exiting config.
+    send_cmd(LD2410_CMD_ENABLE_ENG, sizeof(LD2410_CMD_ENABLE_ENG));
     send_cmd(LD2410_CMD_EXIT_CONF, sizeof(LD2410_CMD_EXIT_CONF));
-    ESP_LOGI(TAG, "LD2410C ready (basic frames only)");
+    ESP_LOGI(TAG, "LD2410C ready (engineering frames enabled)");
 }
 
+// ============================================================================
+// Radar UART read task
+// ============================================================================
 static void radar_read_task(void *arg)
 {
     uint8_t chunk[128];
     uint8_t stream[RADAR_RX_BUF];
-    size_t stream_len = 0;
-    char json[BLE_MAX_PAYLOAD];
-    uint32_t frames = 0;
-    int64_t last_frame_us = 0;
-    int64_t last_rx_log_us = 0;
+    size_t  stream_len = 0;
+    char    json[BLE_MAX_PAYLOAD];
+    uint32_t frames          = 0;
+    int64_t  last_frame_us   = 0;
+    int64_t  last_rx_log_us  = 0;
 
     while (1) {
         int len = uart_read_bytes(RADAR_UART_PORT, chunk, sizeof(chunk),
                                   pdMS_TO_TICKS(50));
-        if (len > 0) {
-            if (stream_len + (size_t)len > sizeof(stream)) {
-                stream_len = 0;
-            }
-            memcpy(stream + stream_len, chunk, (size_t)len);
-            stream_len += (size_t)len;
-        } else {
+        if (len <= 0) {
             vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
+            goto check_timeout;
         }
 
+        // FIX #4: Discard oldest data to make room, then copy — no dropped copy.
+        if (stream_len + (size_t)len > sizeof(stream)) {
+            // Shift out enough bytes from the front to fit.
+            size_t overflow = (stream_len + (size_t)len) - sizeof(stream);
+            if (overflow >= stream_len) {
+                stream_len = 0;
+            } else {
+                memmove(stream, stream + overflow, stream_len - overflow);
+                stream_len -= overflow;
+            }
+        }
+        memcpy(stream + stream_len, chunk, (size_t)len);
+        stream_len += (size_t)len;
+
         size_t i = 0;
-        for (; i + LD2410_BAS_LEN <= stream_len; ) {
+        while (i + 10 <= stream_len) {   // need at least header+len+type
             if (memcmp(&stream[i], LD2410_DATA_HDR, 4) != 0) {
                 i++;
                 continue;
             }
 
-            const uint8_t type = stream[i + 6];
-            // Basic frames: [6]=0x02, [7]=0xAA, target data at [8..14].
+            // FIX #2 (basic frame): always parse data_len from the frame,
+            // never assume it.
+            const uint16_t data_len =
+                (uint16_t)(stream[i + 4] | (stream[i + 5] << 8));
+            const size_t   full_frame = 4 + 2 + (size_t)data_len + 4;
 
-            if (type == 0x02 && i + LD2410_BAS_LEN <= stream_len) {
-                if (memcmp(&stream[i + LD2410_BAS_TAIL], LD2410_DATA_TLR, 4) != 0) {
+            if (i + full_frame > stream_len) {
+                // Incomplete frame — wait for more data.
+                break;
+            }
+
+            // Verify footer.
+            const size_t footer_off = i + 4 + 2 + (size_t)data_len;
+            if (memcmp(&stream[footer_off], LD2410_DATA_TLR, 4) != 0) {
+                i++;
+                continue;
+            }
+
+            const uint8_t type = stream[i + 6];
+
+            if (type == 0x01) {
+                // Engineering frame
+                radar_snapshot_t snap;
+                snap.state          = stream[i + 8];
+                snap.moving_dist_cm =
+                    (uint16_t)(stream[i + 9]  | (stream[i + 10] << 8));
+                snap.moving_energy  = stream[i + 11];
+                snap.static_dist_cm =
+                    (uint16_t)(stream[i + 12] | (stream[i + 13] << 8));
+                snap.static_energy  = stream[i + 14];
+
+                for (int g = 0; g < SENSOR_GATE_COUNT && g < LD2410_ENG_HW_GATES; g++) {
+                    snap.moving_gates[g] =
+                        stream[i + LD2410_ENG_GATE_OFFSET + g];
+                    snap.static_gates[g] =
+                        stream[i + LD2410_ENG_GATE_OFFSET + LD2410_ENG_HW_GATES + g];
+                }
+                snap.updated_us = esp_timer_get_time();
+
+                xSemaphoreTake(g_radar_mutex, portMAX_DELAY);
+                g_radar = snap;
+                xSemaphoreGive(g_radar_mutex);
+
+                last_frame_us = snap.updated_us;
+                frames++;
+                if (frames == 1 || frames % 50 == 0) {
+                    ESP_LOGI(TAG, "ENG #%lu state=%u md=%u me=%u sd=%u se=%u "
+                             "mg[0]=%u sg[0]=%u",
+                             (unsigned long)frames, snap.state,
+                             snap.moving_dist_cm, snap.moving_energy,
+                             snap.static_dist_cm, snap.static_energy,
+                             snap.moving_gates[0], snap.static_gates[0]);
+                }
+
+                xSemaphoreTake(g_radar_mutex, portMAX_DELAY);
+                int n = radar_format_json_locked(json, sizeof(json), &g_radar);
+                xSemaphoreGive(g_radar_mutex);
+                if (n > 0) ble_notify_radar_async(json, (size_t)n);
+
+            } else if (type == 0x02) {
+                // Basic frame — validate expected data length
+                if (data_len != LD2410_BAS_DATA_LEN) {
+                    ESP_LOGW(TAG, "Basic frame unexpected data_len=%u", data_len);
                     i++;
                     continue;
                 }
 
-                const uint8_t state = stream[i + 8];
-                const uint16_t m_dist =
-                    (uint16_t)(stream[i + 9] | (stream[i + 10] << 8));
-                const uint8_t m_eng = stream[i + 11];
-                const uint16_t s_dist =
+                radar_snapshot_t snap = g_radar; // preserve gate data
+                snap.state          = stream[i + 8];
+                snap.moving_dist_cm =
+                    (uint16_t)(stream[i + 9]  | (stream[i + 10] << 8));
+                snap.moving_energy  = stream[i + 11];
+                snap.static_dist_cm =
                     (uint16_t)(stream[i + 12] | (stream[i + 13] << 8));
-                const uint8_t s_eng = stream[i + 14];
+                snap.static_energy  = stream[i + 14];
+                snap.updated_us     = esp_timer_get_time();
 
-                g_radar.state = state;
-                g_radar.moving_dist_cm = m_dist;
-                g_radar.moving_energy = m_eng;
-                g_radar.static_dist_cm = s_dist;
-                g_radar.static_energy = s_eng;
-                memset(g_radar.moving_gates, 0, sizeof(g_radar.moving_gates));
-                memset(g_radar.static_gates, 0, sizeof(g_radar.static_gates));
-                g_radar.updated_us = esp_timer_get_time();
-                last_frame_us = g_radar.updated_us;
+                xSemaphoreTake(g_radar_mutex, portMAX_DELAY);
+                g_radar = snap;
+                xSemaphoreGive(g_radar_mutex);
 
+                last_frame_us = snap.updated_us;
                 frames++;
                 if (frames == 1 || frames % 50 == 0) {
                     ESP_LOGI(TAG, "BAS #%lu state=%u md=%u me=%u sd=%u se=%u",
-                             (unsigned long)frames, state, m_dist, m_eng,
-                             s_dist, s_eng);
+                             (unsigned long)frames, snap.state,
+                             snap.moving_dist_cm, snap.moving_energy,
+                             snap.static_dist_cm, snap.static_energy);
                 }
 
-                int n = radar_format_json(json, sizeof(json));
-                ble_notify_radar(json, (size_t)n);
-                i += LD2410_BAS_LEN;
+                xSemaphoreTake(g_radar_mutex, portMAX_DELAY);
+                int n = radar_format_json_locked(json, sizeof(json), &g_radar);
+                xSemaphoreGive(g_radar_mutex);
+                if (n > 0) ble_notify_radar_async(json, (size_t)n);
 
             } else {
+                // Unknown frame type — skip past it
                 i++;
+                continue;
             }
+
+            i += full_frame;
         }
 
-        if (i < stream_len) {
-            memmove(stream, stream + i, stream_len - i);
+        // Compact the stream buffer.
+        if (i > 0 && i <= stream_len) {
+            if (i < stream_len) {
+                memmove(stream, stream + i, stream_len - i);
+            }
             stream_len -= i;
-        } else {
-            stream_len = 0;
         }
 
-        const int64_t now_us = esp_timer_get_time();
-        if (frames == 0 && now_us - last_rx_log_us > 5000000) {
-            last_rx_log_us = now_us;
-            ESP_LOGW(TAG, "No radar UART frames yet (tx=%d rx=%d baud=%d). "
-                     "Check wiring: ESP TX->sensor RX, ESP RX->sensor TX.",
-                     RADAR_TXD, RADAR_RXD, SENSOR_BAUD);
-        } else if (frames > 0 && now_us - last_frame_us > 3000000 &&
-                   now_us - last_rx_log_us > 3000000) {
-            last_rx_log_us = now_us;
-            ESP_LOGW(TAG, "Radar UART went quiet after %lu frames",
-                     (unsigned long)frames);
+check_timeout:
+        {
+            const int64_t now_us = esp_timer_get_time();
+            if (frames == 0 && now_us - last_rx_log_us > 5000000LL) {
+                last_rx_log_us = now_us;
+                ESP_LOGW(TAG, "No radar UART frames yet (tx=%d rx=%d baud=%d). "
+                         "Check wiring: ESP TX->sensor RX, ESP RX->sensor TX.",
+                         RADAR_TXD, RADAR_RXD, SENSOR_BAUD);
+            } else if (frames > 0 && now_us - last_frame_us > 3000000LL &&
+                       now_us - last_rx_log_us > 3000000LL) {
+                last_rx_log_us = now_us;
+                ESP_LOGW(TAG, "Radar UART went quiet after %lu frames",
+                         (unsigned long)frames);
+            }
         }
     }
 }
 
-
 // ============================================================================
-// app_main — matches the proximity_sensor_prph example structure exactly
+// app_main
 // ============================================================================
 void app_main(void)
 {
     int rc;
+
+    // Create synchronization primitives before any task is spawned.
+    g_radar_mutex  = xSemaphoreCreateMutex();
+    g_notify_mutex = xSemaphoreCreateMutex();
+    assert(g_radar_mutex  != NULL);
+    assert(g_notify_mutex != NULL);
+
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -581,12 +739,15 @@ void app_main(void)
         return;
     }
 
+    // ble_npl_event_init must be called after nimble_port_init — the NPL
+    // FreeRTOS layer isn't ready until the port is initialized.
+    ble_npl_event_init(&g_notify_event, notify_event_cb, NULL);
+
     ble_hs_cfg.sync_cb           = ble_on_sync;
     ble_hs_cfg.reset_cb          = ble_on_reset;
     ble_hs_cfg.gatts_register_cb = gatt_register_cb;
     ble_hs_cfg.store_status_cb   = ble_store_util_status_rr;
 
-    // No bonding — GATT attrs are not encrypted; bonding caused Android flakiness.
     ble_hs_cfg.sm_bonding = 0;
     ble_hs_cfg.sm_io_cap  = BLE_HS_IO_NO_INPUT_OUTPUT;
     ble_hs_cfg.sm_mitm    = 0;
@@ -608,10 +769,10 @@ void app_main(void)
     radar_uart_init();
     sensor_init();
 
-    xTaskCreate(radar_read_task, "radar", 4096, NULL, 5, NULL);
-    xTaskCreate(radar_ble_task, "radar_ble", 3072, NULL, 4, NULL);
+    xTaskCreate(radar_read_task, "radar",     4096, NULL, 5, NULL);
+    xTaskCreate(radar_ble_task,  "radar_ble", 3072, NULL, 4, NULL);
 
     ESP_LOGI(TAG,
-             "Ready board=XIAO ESP32S3 Sense sensor=%s gates=%d ble=%s",
-             SENSOR_NAME, SENSOR_GATE_COUNT, BLE_DEVICE_NAME);
+             "Ready board=XIAO ESP32S3 Sense sensor=%s gates=%d ble=%s mtu=%d",
+             SENSOR_NAME, SENSOR_GATE_COUNT, BLE_DEVICE_NAME, BLE_PREFERRED_MTU);
 }
