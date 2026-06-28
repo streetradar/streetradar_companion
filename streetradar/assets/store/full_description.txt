@@ -1,0 +1,13 @@
+StreetRadar turns your phone into a real-time dashboard for the StreetRadar car rear-proximity radar system.
+
+Pair with the StreetRadar board (XIAO ESP32S3 Sense) via Bluetooth to view live radar telemetry, distance readings, and proximity alerts — all without an internet connection or cloud service.
+
+Features:
+• Live radar distance and object data relayed from the StreetRadar board
+• Safety score based on recent proximity events
+• Critical and warning alerts with severity indicators
+• Radar tab with real-time distance and object-class display
+• On-device vision processing with bundled YOLO model
+• Works offline — no account or internet required
+
+Requires a StreetRadar hardware board (sold separately).

@@ -1,7 +1,7 @@
 name: streetradar
 description: "Car rear-proximity radar companion app."
 publish_to: "none"
-version: 1.0.0+1
+version: 1.0.0+2
 
 environment:
   sdk: ^3.11.0
@@ -15,11 +15,25 @@ dependencies:
   # Simple state management
   provider: ^6.1.2
   path_provider: ^2.1.5
+  permission_handler: ^12.0.3
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
 
 flutter:
   uses-material-design: true
+
+  assets:
+    - assets/icon/
+    - assets/store/
+
+flutter_launcher_icons:
+  image_path: "assets/icon/icon.png"
+  android: true
+  ios: true
+  min_sdk_android: 21
+  adaptive_icon_background: "#1976D2"
+  adaptive_icon_foreground: "assets/icon/adaptive_foreground.png"

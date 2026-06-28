@@ -4,15 +4,11 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 import '../models/radar_data.dart';
 
-enum DeviceConnectionState {
-  disconnected,
-  scanning,
-  connecting,
-  connected,
-}
+enum DeviceConnectionState { disconnected, scanning, connecting, connected }
 
 class Esp32Service extends ChangeNotifier {
   static const String deviceName = 'StreetRadar';
@@ -36,7 +32,8 @@ class Esp32Service extends ChangeNotifier {
   RadarData? get latestData => _latestData;
   String? get errorMessage => _errorMessage;
   bool get isConnected => _connState == DeviceConnectionState.connected;
-  List<BluetoothDevice> get scannedDevices => List.unmodifiable(_scannedDevices);
+  List<BluetoothDevice> get scannedDevices =>
+      List.unmodifiable(_scannedDevices);
 
   /// Start scanning for StreetRadar devices. Discovered devices are added to
   /// [scannedDevices] and shown in the UI; the user then taps Connect on one.
@@ -44,6 +41,20 @@ class Esp32Service extends ChangeNotifier {
     if (_connState == DeviceConnectionState.scanning) return;
 
     _setError(null);
+
+    final results = await [
+      Permission.bluetoothScan,
+      Permission.bluetoothConnect,
+      Permission.locationWhenInUse,
+    ].request();
+    if (results.values.any((s) => s.isDenied)) {
+      _setError(
+        'Bluetooth and location permissions are required to scan for devices.',
+      );
+      _setState(DeviceConnectionState.disconnected);
+      return;
+    }
+
     _cleanupConnection();
     _scannedDevices.clear();
     _setState(DeviceConnectionState.scanning);
@@ -131,7 +142,8 @@ class Esp32Service extends ChangeNotifier {
 
     try {
       _connSub = dev.connectionState.listen((state) {
-        if (state == BluetoothConnectionState.disconnected && !_teardownInProgress) {
+        if (state == BluetoothConnectionState.disconnected &&
+            !_teardownInProgress) {
           _handleDisconnect();
         }
       });
@@ -281,11 +293,7 @@ class Esp32Service extends ChangeNotifier {
         _jsonBuffer.write(buf.substring(end + 1));
       }
 
-      if (kDebugMode) {
-        debugPrint('Radar RX: $raw');
-      }
-      final Map<String, dynamic> json =
-          jsonDecode(raw) as Map<String, dynamic>;
+      final Map<String, dynamic> json = jsonDecode(raw) as Map<String, dynamic>;
       if (json['t'] == 'r') {
         _latestData = RadarData.fromJson(json);
         notifyListeners();

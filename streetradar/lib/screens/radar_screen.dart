@@ -14,16 +14,12 @@ class RadarScreen extends StatelessWidget {
     return Scaffold(
       backgroundColor: Colors.grey.shade50,
       body: SafeArea(
-        child: CustomScrollView(
-          slivers: [
-            SliverToBoxAdapter(child: _Header(svc: svc)),
-            SliverToBoxAdapter(child: _RearRadarVisualization(data: data)),
-            SliverToBoxAdapter(
-              child: _SectionLabel(label: 'Range Profile'),
-            ),
-            SliverToBoxAdapter(child: _GateEnergyChart(data: data)),
-            SliverToBoxAdapter(child: _NearbyList(data: data)),
-            const SliverToBoxAdapter(child: SizedBox(height: 16)),
+        child: Column(
+          children: [
+            _Header(svc: svc),
+            Expanded(child: _RearRadarVisualization(data: data)),
+            SizedBox(height: 120, child: _NearbyList(data: data)),
+            const SizedBox(height: 16),
           ],
         ),
       ),
@@ -55,9 +51,7 @@ class _Header extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
             decoration: BoxDecoration(
-              color: isActive
-                  ? Colors.green.shade50
-                  : Colors.red.shade50,
+              color: isActive ? Colors.green.shade50 : Colors.red.shade50,
               borderRadius: BorderRadius.circular(20),
             ),
             child: Row(
@@ -74,7 +68,9 @@ class _Header extends StatelessWidget {
                 Text(
                   isActive ? 'Active' : 'Offline',
                   style: TextStyle(
-                    color: isActive ? Colors.green.shade700 : Colors.red.shade700,
+                    color: isActive
+                        ? Colors.green.shade700
+                        : Colors.red.shade700,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
                   ),
@@ -90,23 +86,87 @@ class _Header extends StatelessWidget {
 
 // Shared layout for rear radar scene (lane track vs your-car footer).
 class _RadarSceneLayout {
-  static const double sceneHeight = 300;
   static const double topPad = 36;
   static const double footerH = 48;
   static const double approachBlockH = 68;
 
-  static double laneBottom(double sceneHeight) => sceneHeight - footerH;
-  static double trackHeight(double sceneHeight) => laneBottom(sceneHeight) - topPad;
+  static double laneBottom(double h) => h - footerH;
+  static double trackHeight(double h) => laneBottom(h) - topPad;
 }
 
 // ---- Rear radar scene ------------------------------------------------------
 // Top-down rear lane: your car at bottom, detected vehicle slides in by distance.
-class _RearRadarVisualization extends StatelessWidget {
+class _RearRadarVisualization extends StatefulWidget {
   final RadarData? data;
   const _RearRadarVisualization({required this.data});
 
   @override
+  State<_RearRadarVisualization> createState() =>
+      _RearRadarVisualizationState();
+}
+
+class _RearRadarVisualizationState extends State<_RearRadarVisualization>
+    with TickerProviderStateMixin {
+  late final AnimationController _pulseCtrl;
+  late final AnimationController _scanCtrl;
+  late final Animation<double> _pulseAnim;
+
+  @override
+  void initState() {
+    super.initState();
+
+    _pulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 700),
+    );
+    _pulseAnim = CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut);
+
+    _scanCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1800),
+    )..repeat();
+
+    _syncAnimations();
+  }
+
+  @override
+  void didUpdateWidget(_RearRadarVisualization old) {
+    super.didUpdateWidget(old);
+    _syncAnimations();
+  }
+
+  void _syncAnimations() {
+    final distM = widget.data?.nearestDistanceM ?? 0.0;
+    final hasTarget = distM > 0;
+    final isClose = hasTarget && distM < 3.0;
+    final isApproaching = hasTarget && distM >= 3.0 && distM < 6.0;
+
+    if (isClose) {
+      if (!_pulseCtrl.isAnimating) {
+        _pulseCtrl.repeat(reverse: true);
+      }
+      _scanCtrl.stop();
+    } else if (isApproaching) {
+      _pulseCtrl.stop();
+      _pulseCtrl.value = 0;
+      if (!_scanCtrl.isAnimating) _scanCtrl.repeat();
+    } else {
+      _pulseCtrl.stop();
+      _pulseCtrl.value = 0;
+      if (!_scanCtrl.isAnimating) _scanCtrl.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulseCtrl.dispose();
+    _scanCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final data = widget.data;
     final connected = data != null;
     final maxRange = data?.maxRangeM ?? 3.75;
     final distM = data?.nearestDistanceM ?? 0.0;
@@ -135,19 +195,37 @@ class _RearRadarVisualization extends StatelessWidget {
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      child: Container(
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: statusColor.withValues(alpha: 0.35), width: 2),
-          boxShadow: [
-            BoxShadow(
-              color: statusColor.withValues(alpha: 0.1),
-              blurRadius: 14,
-              offset: const Offset(0, 4),
+      child: AnimatedBuilder(
+        animation: _pulseAnim,
+        builder: (context, child) {
+          final glowAlpha = (connected && hasTarget && distM < 3.0)
+              ? 0.08 + _pulseAnim.value * 0.18
+              : 0.1;
+          final borderAlpha = (connected && hasTarget && distM < 3.0)
+              ? 0.35 + _pulseAnim.value * 0.45
+              : 0.35;
+
+          return Container(
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: statusColor.withValues(alpha: borderAlpha),
+                width: 2,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: statusColor.withValues(alpha: glowAlpha),
+                  blurRadius: (connected && hasTarget && distM < 3.0)
+                      ? 18 + _pulseAnim.value * 12
+                      : 14,
+                  offset: const Offset(0, 4),
+                ),
+              ],
             ),
-          ],
-        ),
+            child: child,
+          );
+        },
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -157,31 +235,38 @@ class _RearRadarVisualization extends StatelessWidget {
                 children: [
                   Icon(Icons.sensors, color: statusColor, size: 18),
                   const SizedBox(width: 6),
-                  Text(
-                    statusLabel,
-                    style: TextStyle(
-                      color: statusColor,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+                  Flexible(
+                    child: Text(
+                      statusLabel,
+                      style: TextStyle(
+                        color: statusColor,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                      maxLines: 1,
                     ),
                   ),
-                  const Spacer(),
+                  const SizedBox(width: 6),
                   if (connected)
-                    Text(
-                      hasTarget
-                          ? '${distM.toStringAsFixed(1)} m'
-                          : 'No target',
-                      style: TextStyle(
-                        color: Colors.grey.shade700,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
+                    Flexible(
+                      child: Text(
+                        hasTarget
+                            ? '${distM.toStringAsFixed(1)} m'
+                            : 'No target',
+                        style: TextStyle(
+                          color: Colors.grey.shade700,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                        maxLines: 1,
                       ),
                     ),
                 ],
               ),
             ),
-            SizedBox(
-              height: _RadarSceneLayout.sceneHeight,
+            Expanded(
               child: ClipRRect(
                 borderRadius: const BorderRadius.vertical(
                   bottom: Radius.circular(14),
@@ -191,31 +276,43 @@ class _RearRadarVisualization extends StatelessWidget {
                   duration: const Duration(milliseconds: 350),
                   curve: Curves.easeOutCubic,
                   builder: (context, animDist, _) {
-                    return Stack(
-                      fit: StackFit.expand,
-                      clipBehavior: Clip.none,
-                      children: [
-                        CustomPaint(
-                          painter: _RearLanePainter(
-                            maxRangeM: maxRange,
-                            statusColor: statusColor,
-                            scanning: connected && !hasTarget,
-                          ),
-                        ),
-                        const _YourCar(),
-                        if (connected && hasTarget)
-                          _ApproachingCar(
-                            distM: animDist,
-                            maxRangeM: maxRange,
-                            color: statusColor,
-                            energy: energy,
-                          ),
-                        Positioned(
-                          left: 8,
-                          top: 8,
-                          child: _RangeLegend(maxRangeM: maxRange),
-                        ),
-                      ],
+                    return LayoutBuilder(
+                      builder: (context, constraints) {
+                        final sceneH = constraints.maxHeight;
+                        return Stack(
+                          fit: StackFit.expand,
+                          clipBehavior: Clip.none,
+                          children: [
+                            AnimatedBuilder(
+                              animation: _scanCtrl,
+                              builder: (context, _) => CustomPaint(
+                                painter: _RearLanePainter(
+                                  maxRangeM: maxRange,
+                                  statusColor: statusColor,
+                                  scanning: connected && !hasTarget,
+                                  scanProgress: _scanCtrl.value,
+                                  distM: hasTarget ? animDist : null,
+                                ),
+                              ),
+                            ),
+                            const _YourCar(),
+                            if (connected && hasTarget)
+                              _ApproachingCar(
+                                distM: animDist,
+                                maxRangeM: maxRange,
+                                color: statusColor,
+                                energy: energy,
+                                pulseAnim: _pulseAnim,
+                                sceneHeight: sceneH,
+                              ),
+                            Positioned(
+                              left: 8,
+                              top: 8,
+                              child: _RangeLegend(maxRangeM: maxRange),
+                            ),
+                          ],
+                        );
+                      },
                     );
                   },
                 ),
@@ -238,6 +335,150 @@ class _RearRadarVisualization extends StatelessWidget {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Lane painter — road stripes, distance rings, optional sweep line.
+// ---------------------------------------------------------------------------
+class _RearLanePainter extends CustomPainter {
+  final double maxRangeM;
+  final Color statusColor;
+  final bool scanning;
+  final double scanProgress; // 0..1 repeating
+  final double? distM; // non-null when a target is present
+
+  const _RearLanePainter({
+    required this.maxRangeM,
+    required this.statusColor,
+    required this.scanning,
+    required this.scanProgress,
+    this.distM,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final laneBottom = _RadarSceneLayout.laneBottom(size.height);
+    final topPad = _RadarSceneLayout.topPad;
+    if (laneBottom <= topPad) return;
+    final trackH = laneBottom - topPad;
+    final laneW = size.width;
+
+    // ---- Background --------------------------------------------------------
+    final bgPaint = Paint()
+      ..shader = LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [const Color(0xFF1A2030), const Color(0xFF151B24)],
+      ).createShader(Rect.fromLTWH(0, topPad, laneW, laneBottom - topPad));
+    canvas.drawRect(Rect.fromLTRB(0, topPad, laneW, laneBottom), bgPaint);
+
+    // ---- Lane markings (dashed center lines) --------------------------------
+    final dashPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.10)
+      ..strokeWidth = 2;
+
+    void drawDashedLine(double x) {
+      const dashH = 18.0;
+      const gapH = 14.0;
+      double y = topPad + 8;
+      while (y < laneBottom - 8) {
+        canvas.drawLine(Offset(x, y), Offset(x, y + dashH), dashPaint);
+        y += dashH + gapH;
+      }
+    }
+
+    drawDashedLine(laneW * 1 / 3);
+    drawDashedLine(laneW * 2 / 3);
+
+    // ---- Distance rings ----------------------------------------------------
+    const ringCount = 4;
+    for (int i = 1; i <= ringCount; i++) {
+      final fraction = i / ringCount;
+      // fraction=1 → top of lane (max range), fraction=0 → bottom (near you)
+      final y = topPad + trackH * (1.0 - fraction);
+      final distLabel = (maxRangeM * fraction).toStringAsFixed(1);
+
+      // Ring line
+      final ringPaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.07)
+        ..strokeWidth = 1;
+      canvas.drawLine(Offset(0, y), Offset(laneW, y), ringPaint);
+
+      // Label
+      final tp = TextPainter(
+        text: TextSpan(
+          text: '${distLabel}m',
+          style: TextStyle(
+            color: Colors.white.withValues(alpha: 0.22),
+            fontSize: 9,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(laneW - tp.width - 6, y - tp.height - 2));
+    }
+
+    // ---- Proximity danger gradient (when target present) -------------------
+    if (distM != null && distM! > 0) {
+      final fraction = (distM! / maxRangeM).clamp(0.0, 1.0);
+      // Danger zone from "your car" up to where the target is
+      final targetY = topPad + trackH * (1.0 - fraction);
+      final dangerAlpha = ((1.0 - fraction) * 0.28).clamp(0.0, 0.28);
+
+      final dangerPaint = Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.bottomCenter,
+          end: Alignment.topCenter,
+          stops: const [0.0, 1.0],
+          colors: [
+            statusColor.withValues(alpha: dangerAlpha),
+            statusColor.withValues(alpha: 0.0),
+          ],
+        ).createShader(Rect.fromLTRB(0, targetY, laneW, laneBottom));
+      canvas.drawRect(
+        Rect.fromLTRB(0, targetY, laneW, laneBottom),
+        dangerPaint,
+      );
+    }
+
+    // ---- Sweep line (only when scanning / no target) -----------------------
+    if (scanning) {
+      // Sweeps top-to-bottom then fades out
+      final sweepY = topPad + trackH * scanProgress;
+
+      // Glow leading edge
+      final glowPaint = Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            statusColor.withValues(alpha: 0.0),
+            statusColor.withValues(alpha: 0.18),
+            statusColor.withValues(alpha: 0.5),
+          ],
+          stops: const [0.0, 0.7, 1.0],
+        ).createShader(Rect.fromLTWH(0, sweepY - 36, laneW, 36));
+      canvas.drawRect(Rect.fromLTWH(0, sweepY - 36, laneW, 36), glowPaint);
+
+      // Hard leading line
+      final linePaint = Paint()
+        ..color = statusColor.withValues(alpha: 0.65)
+        ..strokeWidth = 1.5;
+      canvas.drawLine(Offset(0, sweepY), Offset(laneW, sweepY), linePaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_RearLanePainter old) =>
+      old.scanProgress != scanProgress ||
+      old.statusColor != statusColor ||
+      old.scanning != scanning ||
+      old.distM != distM ||
+      old.maxRangeM != maxRangeM;
+}
+
+// ---------------------------------------------------------------------------
+// Your car — fixed footer strip.
+// ---------------------------------------------------------------------------
 class _YourCar extends StatelessWidget {
   const _YourCar();
 
@@ -275,91 +516,117 @@ class _YourCar extends StatelessWidget {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Approaching car — positioned by distance, with pulse glow when close.
+// ---------------------------------------------------------------------------
 class _ApproachingCar extends StatelessWidget {
   final double distM;
   final double maxRangeM;
   final Color color;
   final int energy;
+  final Animation<double> pulseAnim;
+  final double sceneHeight;
 
   const _ApproachingCar({
     required this.distM,
     required this.maxRangeM,
     required this.color,
     required this.energy,
+    required this.pulseAnim,
+    required this.sceneHeight,
   });
 
   @override
   Widget build(BuildContext context) {
-    final laneBottom = _RadarSceneLayout.laneBottom(_RadarSceneLayout.sceneHeight);
-    final track = _RadarSceneLayout.trackHeight(_RadarSceneLayout.sceneHeight);
-    final fraction = (distM / maxRangeM).clamp(0.05, 1.0);
-    final top = (_RadarSceneLayout.topPad + track * (1.0 - fraction))
-        .clamp(
-          _RadarSceneLayout.topPad,
-          laneBottom - _RadarSceneLayout.approachBlockH,
-        );
+    final laneBottom = _RadarSceneLayout.laneBottom(sceneHeight);
+    final track = _RadarSceneLayout.trackHeight(sceneHeight);
+    final topPad = _RadarSceneLayout.topPad;
+    if (laneBottom <= topPad || track <= 0) return const SizedBox.shrink();
 
-    return Positioned(
-      top: top,
-      left: 0,
-      right: 0,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.15),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: color.withValues(alpha: 0.5)),
-            ),
-            child: Text(
-              '${distM.toStringAsFixed(1)} m',
-              style: TextStyle(
-                color: color,
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ),
-          const SizedBox(height: 4),
-          Transform.rotate(
-            angle: 3.14159265,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 5),
-              decoration: BoxDecoration(
-                color: color,
-                borderRadius: BorderRadius.circular(10),
-                boxShadow: [
-                  BoxShadow(
-                    color: color.withValues(alpha: 0.45),
-                    blurRadius: 12,
-                    spreadRadius: 1,
+    final fraction = (distM / maxRangeM).clamp(0.05, 1.0);
+    final centerY = topPad + track * (1.0 - fraction);
+
+    const blockH = _RadarSceneLayout.approachBlockH;
+    final top = (centerY - blockH / 2).clamp(
+      topPad.toDouble(),
+      (laneBottom - blockH).clamp(topPad.toDouble(), double.infinity),
+    );
+
+    return AnimatedBuilder(
+      animation: pulseAnim,
+      builder: (context, _) {
+        final glowRadius = 10.0 + pulseAnim.value * 16.0;
+        final glowAlpha = 0.35 + pulseAnim.value * 0.35;
+
+        return Positioned(
+          top: top,
+          left: 0,
+          right: 0,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Distance badge
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.15),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: color.withValues(alpha: 0.5)),
+                ),
+                child: Text(
+                  '${distM.toStringAsFixed(1)} m',
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
                   ),
-                ],
+                ),
               ),
-              child: const Icon(
-                Icons.directions_car,
-                color: Colors.white,
-                size: 32,
+              const SizedBox(height: 4),
+              // Car icon (rotated 180° = facing toward viewer)
+              Transform.rotate(
+                angle: 3.14159265,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: color,
+                    borderRadius: BorderRadius.circular(10),
+                    boxShadow: [
+                      BoxShadow(
+                        color: color.withValues(alpha: glowAlpha),
+                        blurRadius: glowRadius,
+                        spreadRadius: pulseAnim.value * 2,
+                      ),
+                    ],
+                  ),
+                  child: const Icon(
+                    Icons.directions_car,
+                    color: Colors.white,
+                    size: 32,
+                  ),
+                ),
               ),
-            ),
+              // Energy bar
+              if (energy > 0) ...[
+                const SizedBox(height: 6),
+                SizedBox(
+                  width: 64,
+                  child: LinearProgressIndicator(
+                    value: (energy / 100.0).clamp(0.0, 1.0),
+                    backgroundColor: color.withValues(alpha: 0.2),
+                    color: color,
+                    minHeight: 4,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ],
+            ],
           ),
-          if (energy > 0) ...[
-            const SizedBox(height: 6),
-            SizedBox(
-              width: 64,
-              child: LinearProgressIndicator(
-                value: energy / 100.0,
-                backgroundColor: color.withValues(alpha: 0.2),
-                color: color,
-                minHeight: 4,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-          ],
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -411,132 +678,6 @@ class _RangeLegend extends StatelessWidget {
   }
 }
 
-class _RearLanePainter extends CustomPainter {
-  final double maxRangeM;
-  final Color statusColor;
-  final bool scanning;
-
-  _RearLanePainter({
-    required this.maxRangeM,
-    required this.statusColor,
-    required this.scanning,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final bg = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [const Color(0xFF1A2332), const Color(0xFF2D3A4F)],
-      ).createShader(Offset.zero & size);
-    canvas.drawRect(Offset.zero & size, bg);
-
-    const topPad = _RadarSceneLayout.topPad;
-    const bottomPad = _RadarSceneLayout.footerH;
-    final laneBottom = size.height - bottomPad;
-    final trackH = laneBottom - topPad;
-
-    void zone(double startM, double endM, Color color) {
-      final y1 = topPad + trackH * (1.0 - (endM / maxRangeM).clamp(0.0, 1.0));
-      final y2 = topPad + trackH * (1.0 - (startM / maxRangeM).clamp(0.0, 1.0));
-      canvas.drawRect(
-        Rect.fromLTRB(0, y1, size.width, y2),
-        Paint()..color = color.withValues(alpha: 0.22),
-      );
-    }
-
-    zone(6.0, maxRangeM, Colors.green);
-    zone(3.0, 6.0, Colors.orange);
-    zone(0.0, 3.0, Colors.red);
-
-    final laneW = size.width * 0.42;
-    final laneL = (size.width - laneW) / 2;
-    final laneR = laneL + laneW;
-
-    canvas.drawRect(
-      Rect.fromLTRB(laneL, topPad, laneR, laneBottom),
-      Paint()..color = Colors.white.withValues(alpha: 0.06),
-    );
-
-    final dashPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.35)
-      ..strokeWidth = 2
-      ..strokeCap = StrokeCap.round;
-
-    final centerX = size.width / 2;
-    for (double y = topPad; y < laneBottom; y += 18) {
-      canvas.drawLine(Offset(centerX, y), Offset(centerX, y + 10), dashPaint);
-    }
-
-    final edgePaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.25)
-      ..strokeWidth = 2;
-    canvas.drawLine(
-      Offset(laneL, topPad),
-      Offset(laneL, laneBottom),
-      edgePaint,
-    );
-    canvas.drawLine(
-      Offset(laneR, topPad),
-      Offset(laneR, laneBottom),
-      edgePaint,
-    );
-
-    // Lane / footer divider
-    canvas.drawLine(
-      Offset(0, laneBottom),
-      Offset(size.width, laneBottom),
-      Paint()
-        ..color = Colors.white.withValues(alpha: 0.2)
-        ..strokeWidth = 1,
-    );
-
-    final tickPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.45)
-      ..strokeWidth = 1;
-    final textStyle = TextStyle(
-      color: Colors.white.withValues(alpha: 0.55),
-      fontSize: 9,
-    );
-
-    for (final m in [1.0, 2.0, 3.0, 4.0, 5.0]) {
-      if (m > maxRangeM) continue;
-      final y = topPad + trackH * (1.0 - m / maxRangeM);
-      canvas.drawLine(Offset(laneR + 4, y), Offset(laneR + 14, y), tickPaint);
-      final tp = TextPainter(
-        text: TextSpan(text: '${m.toStringAsFixed(0)}m', style: textStyle),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      tp.paint(canvas, Offset(laneR + 16, y - tp.height / 2));
-    }
-
-    if (scanning) {
-      final origin = Offset(centerX, laneBottom - 4);
-      for (var i = 1; i <= 3; i++) {
-        final r = 28.0 * i;
-        final pulse = Paint()
-          ..color = statusColor.withValues(alpha: 0.18 / i)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2;
-        canvas.drawArc(
-          Rect.fromCircle(center: origin, radius: r),
-          -3.14159265 * 0.85,
-          3.14159265 * 0.7,
-          false,
-          pulse,
-        );
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(_RearLanePainter old) =>
-      old.maxRangeM != maxRangeM ||
-      old.statusColor != statusColor ||
-      old.scanning != scanning;
-}
-
 // ---- Nearby objects list ---------------------------------------------------
 class _NearbyList extends StatelessWidget {
   final RadarData? data;
@@ -544,36 +685,29 @@ class _NearbyList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (data == null || data!.targetState == TargetState.none) {
-      return Padding(
-        padding: const EdgeInsets.all(16),
-        child: Text(
-          'No objects detected in range',
-          style: TextStyle(color: Colors.grey.shade500, fontSize: 13),
-        ),
-      );
-    }
-
+    final hasTarget = data != null && data!.targetState != TargetState.none;
     final items = <_ObjectItem>[];
-    if (data!.movingDistCm > 0) {
-      items.add(
-        _ObjectItem(
-          label: 'Moving Vehicle',
-          distM: data!.movingDistCm / 100.0,
-          energy: data!.movingEnergy,
-          isMoving: true,
-        ),
-      );
-    }
-    if (data!.staticDistCm > 0) {
-      items.add(
-        _ObjectItem(
-          label: 'Stationary Object',
-          distM: data!.staticDistCm / 100.0,
-          energy: data!.staticEnergy,
-          isMoving: false,
-        ),
-      );
+    if (data != null) {
+      if (data!.movingDistCm > 0) {
+        items.add(
+          _ObjectItem(
+            label: 'Moving Vehicle',
+            distM: data!.movingDistCm / 100.0,
+            energy: data!.movingEnergy,
+            isMoving: true,
+          ),
+        );
+      }
+      if (data!.staticDistCm > 0) {
+        items.add(
+          _ObjectItem(
+            label: 'Stationary Object',
+            distM: data!.staticDistCm / 100.0,
+            energy: data!.staticEnergy,
+            isMoving: false,
+          ),
+        );
+      }
     }
 
     return Column(
@@ -590,7 +724,19 @@ class _NearbyList extends StatelessWidget {
             ),
           ),
         ),
-        ...items.map((it) => _ObjectRow(item: it)),
+        SizedBox(
+          height: 90,
+          child: hasTarget
+              ? Column(
+                  children: items.map((it) => _ObjectRow(item: it)).toList(),
+                )
+              : Center(
+                  child: Text(
+                    'No objects detected in range',
+                    style: TextStyle(color: Colors.grey.shade500, fontSize: 13),
+                  ),
+                ),
+        ),
       ],
     );
   }
@@ -661,183 +807,4 @@ class _ObjectRow extends StatelessWidget {
       ),
     );
   }
-}
-
-// ---- Section label ---------------------------------------------------------
-class _SectionLabel extends StatelessWidget {
-  final String label;
-  const _SectionLabel({required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: Colors.grey.shade800,
-          fontSize: 14,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-    );
-  }
-}
-
-// ---- Gate energy bar chart -------------------------------------------------
-class _GateEnergyChart extends StatelessWidget {
-  final RadarData? data;
-  const _GateEnergyChart({required this.data});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 12),
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              _LegendDot(color: Colors.red.shade400, label: 'Moving'),
-              const SizedBox(width: 16),
-              _LegendDot(color: Colors.blue.shade400, label: 'Static'),
-            ],
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            height: 120,
-            child: data == null
-                ? Center(
-                    child: Text(
-                      'Awaiting radar data…',
-                      style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
-                    ),
-                  )
-                : CustomPaint(
-                    size: const Size(double.infinity, 120),
-                    painter: _GateBarPainter(data: data!),
-                  ),
-          ),
-          const SizedBox(height: 4),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text('0 m', style: TextStyle(color: Colors.grey.shade400, fontSize: 9)),
-              Text('← Distance behind →',
-                  style: TextStyle(color: Colors.grey.shade400, fontSize: 9)),
-              Text(
-                data != null ? '${data!.maxRangeM.toStringAsFixed(1)} m' : '— m',
-                style: TextStyle(color: Colors.grey.shade400, fontSize: 9),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _LegendDot extends StatelessWidget {
-  final Color color;
-  final String label;
-  const _LegendDot({required this.color, required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Container(
-          width: 10,
-          height: 10,
-          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-        ),
-        const SizedBox(width: 5),
-        Text(label, style: TextStyle(color: Colors.grey.shade500, fontSize: 11)),
-      ],
-    );
-  }
-}
-
-class _GateBarPainter extends CustomPainter {
-  final RadarData data;
-  const _GateBarPainter({required this.data});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final gates = data.gateCount;
-    final barGroupWidth = size.width / gates;
-    final barWidth = barGroupWidth * 0.38;
-    final gap = barGroupWidth * 0.04;
-    const topPad = 4.0;
-    final chartH = size.height - topPad;
-
-    final gridPaint = Paint()
-      ..color = Colors.grey.shade200
-      ..strokeWidth = 0.5;
-
-    for (final pct in [0.25, 0.5, 0.75, 1.0]) {
-      final y = topPad + chartH * (1 - pct);
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
-    }
-
-    for (int g = 0; g < gates; g++) {
-      final movE = data.movingGates[g].clamp(0, 100) / 100.0;
-      final staE = data.staticGates[g].clamp(0, 100) / 100.0;
-      final groupX = g * barGroupWidth;
-
-      final movH = movE * chartH;
-      if (movH > 0) {
-        canvas.drawRRect(
-          RRect.fromRectAndCorners(
-            Rect.fromLTWH(groupX + gap, topPad + chartH - movH, barWidth, movH),
-            topLeft: const Radius.circular(2),
-            topRight: const Radius.circular(2),
-          ),
-          Paint()..color = Color.lerp(Colors.red.shade100, Colors.red.shade600, movE)!,
-        );
-      }
-
-      final staH = staE * chartH;
-      if (staH > 0) {
-        canvas.drawRRect(
-          RRect.fromRectAndCorners(
-            Rect.fromLTWH(
-              groupX + gap + barWidth + gap,
-              topPad + chartH - staH,
-              barWidth,
-              staH,
-            ),
-            topLeft: const Radius.circular(2),
-            topRight: const Radius.circular(2),
-          ),
-          Paint()..color = Color.lerp(Colors.blue.shade50, Colors.blue.shade400, staE)!,
-        );
-      }
-
-      if (g % 2 == 0) {
-        final distM = (g + 1) * data.gateWidthM;
-        final label = distM.toStringAsFixed(1);
-        final tp = TextPainter(
-          text: TextSpan(
-            text: label,
-            style: TextStyle(color: Colors.grey.shade400, fontSize: 8),
-          ),
-          textDirection: TextDirection.ltr,
-        )..layout();
-        tp.paint(
-          canvas,
-          Offset(groupX + barGroupWidth / 2 - tp.width / 2, size.height - tp.height),
-        );
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(_GateBarPainter old) => old.data != data;
 }

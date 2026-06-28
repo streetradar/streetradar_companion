@@ -1,4 +1,4 @@
-package com.example.streetradar
+package com.jonathancheng.streetradar
 
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine

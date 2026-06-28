@@ -34,7 +34,7 @@ static const char *TAG = "StreetRadar";
 #if CONFIG_STREETRADAR_SENSOR_LD2410C
   #define SENSOR_NAME         "HLK-LD2410C"
   #define SENSOR_BAUD         256000
-  #define SENSOR_GATE_COUNT   5
+  #define SENSOR_GATE_COUNT   9
   #define SENSOR_GATE_WIDTH_M "0.75"
 #elif CONFIG_STREETRADAR_SENSOR_LD2420
   #define SENSOR_NAME         "HLK-LD2420"
@@ -100,6 +100,10 @@ static const uint8_t LD2410_CMD_ENABLE_ENG[] = {
   #define GATE_FMT_5(arr) (arr)[0],(arr)[1],(arr)[2],(arr)[3],(arr)[4], \
                           (arr)[5],(arr)[6],(arr)[7]
   #define GATE_JSON_FMT   "[%u,%u,%u,%u,%u,%u,%u,%u]"
+#elif SENSOR_GATE_COUNT == 9
+  #define GATE_FMT_5(arr) (arr)[0],(arr)[1],(arr)[2],(arr)[3],(arr)[4], \
+                          (arr)[5],(arr)[6],(arr)[7],(arr)[8]
+  #define GATE_JSON_FMT   "[%u,%u,%u,%u,%u,%u,%u,%u,%u]"
 #else
   #error "Add a GATE_JSON_FMT case for this SENSOR_GATE_COUNT"
 #endif

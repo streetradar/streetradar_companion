@@ -4,7 +4,7 @@ enum TargetState { none, moving, stationary, both }
 
 class RadarData {
   /// Number of distance gates reported by the sensor.
-  /// LD2410C = 9,  LD2420 = 16
+  /// LD2410C = 9,  LD2420 = 8
   final int gateCount;
 
   final List<int> movingGates; // per-gate moving energy   (0-100)
@@ -50,7 +50,7 @@ class RadarData {
   }
 
   /// Metres per gate: 0.75 m for LD2410C, 0.70 m for LD2420.
-  double get gateWidthM => gateCount == 16 ? 0.70 : 0.75;
+  double get gateWidthM => gateCount == 8 ? 0.70 : 0.75;
 
   /// Total detection range in metres.
   double get maxRangeM => gateCount * gateWidthM;
