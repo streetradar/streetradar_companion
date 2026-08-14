@@ -1,35 +1,17 @@
 menu "StreetRadar Configuration"
 
-    choice STREETRADAR_SENSOR
-        prompt "Radar sensor model"
-        default STREETRADAR_SENSOR_LD2410C
-        help
-            Select the HLK radar module connected to UART1.
-
-        config STREETRADAR_SENSOR_LD2410C
-            bool "HLK-LD2410C (5 rear gates x 0.75 m, 256000 baud)"
-            help
-                Standard engineering-mode sensor with reduced gate count
-                for rear-only vehicle detection.
-
-        config STREETRADAR_SENSOR_LD2420
-            bool "HLK-LD2420 (8 rear gates x 0.7 m, 115200 baud)"
-            help
-                Newer sensor with longer range. Reduced gate count
-                for rear-only vehicle detection.
-
-    endchoice
-
     config STREETRADAR_RADAR_TX_PIN
         int "Radar UART TX GPIO"
-        default 43
+        range 0 39
+        default 17
         help
-            XIAO ESP32S3 D6 (UART0_TX). Wire to LD2410 RX.
+            ESP32 UART2 TX. Wire this pin to the LD2451 RX pin.
 
     config STREETRADAR_RADAR_RX_PIN
         int "Radar UART RX GPIO"
-        default 44
+        range 0 39
+        default 16
         help
-            XIAO ESP32S3 D7 (UART0_RX). Wire to LD2410 TX.
+            ESP32 UART2 RX. Wire this pin to the LD2451 TX pin.
 
 endmenu

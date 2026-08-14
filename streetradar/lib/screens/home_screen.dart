@@ -91,6 +91,10 @@ class _ConnectButton extends StatelessWidget {
       await svc.stopScan();
       return;
     }
+    if (svc.connState == DeviceConnectionState.connecting) {
+      await svc.disconnect();
+      return;
+    }
     if (svc.connState != DeviceConnectionState.disconnected) return;
     await svc.startScan();
   }
@@ -117,13 +121,26 @@ class _ConnectButton extends StatelessWidget {
               : null,
         ),
         child: busy
-            ? SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: Colors.blue.shade700,
-                ),
+            ? Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.blue.shade700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    connecting ? 'Cancel' : 'Stop',
+                    style: TextStyle(
+                      color: Colors.blue.shade700,
+                      fontSize: 13,
+                    ),
+                  ),
+                ],
               )
             : Text(
                 svc.isConnected ? 'Disconnect' : 'Scan',
@@ -337,7 +354,7 @@ class _DeviceStatusCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'StreetRadar XIAO',
+                    'StreetRadar ESP32',
                     style: TextStyle(
                       color: Colors.grey.shade900,
                       fontWeight: FontWeight.w500,
@@ -397,7 +414,7 @@ class _DeviceList extends StatelessWidget {
       return Padding(
         padding: const EdgeInsets.only(top: 12),
         child: Text(
-          'Tap Scan to find nearby StreetRadar devices.',
+                    'Tap Scan, then Connect on StreetRadar (not HLK-LD2451).',
           style: TextStyle(color: Colors.grey.shade500, fontSize: 12),
         ),
       );
@@ -473,9 +490,7 @@ class _DeviceRow extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  device.platformName.isNotEmpty
-                      ? device.platformName
-                      : Esp32Service.deviceName,
+                  svc.labelFor(device),
                   style: TextStyle(
                     color: Colors.grey.shade900,
                     fontSize: 13,

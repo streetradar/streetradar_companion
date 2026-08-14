@@ -1,5 +1,8 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
 import '../models/radar_data.dart';
 import '../services/esp32_service.dart';
 
@@ -17,9 +20,9 @@ class RadarScreen extends StatelessWidget {
         child: Column(
           children: [
             _Header(svc: svc),
-            Expanded(child: _RearRadarVisualization(data: data)),
-            SizedBox(height: 120, child: _NearbyList(data: data)),
-            const SizedBox(height: 16),
+            Expanded(child: _VehicleRadarVisualization(data: data)),
+            SizedBox(height: 140, child: _TargetList(data: data)),
+            const SizedBox(height: 12),
           ],
         ),
       ),
@@ -27,7 +30,6 @@ class RadarScreen extends StatelessWidget {
   }
 }
 
-// ---- Header ----------------------------------------------------------------
 class _Header extends StatelessWidget {
   final Esp32Service svc;
   const _Header({required this.svc});
@@ -40,7 +42,7 @@ class _Header extends StatelessWidget {
       child: Row(
         children: [
           Text(
-            'Rear Radar',
+            'Vehicle Radar',
             style: TextStyle(
               color: Colors.grey.shade900,
               fontSize: 22,
@@ -84,28 +86,23 @@ class _Header extends StatelessWidget {
   }
 }
 
-// Shared layout for rear radar scene (lane track vs your-car footer).
 class _RadarSceneLayout {
-  static const double topPad = 36;
+  static const double topPad = 28;
   static const double footerH = 48;
-  static const double approachBlockH = 68;
-
   static double laneBottom(double h) => h - footerH;
   static double trackHeight(double h) => laneBottom(h) - topPad;
 }
 
-// ---- Rear radar scene ------------------------------------------------------
-// Top-down rear lane: your car at bottom, detected vehicle slides in by distance.
-class _RearRadarVisualization extends StatefulWidget {
+class _VehicleRadarVisualization extends StatefulWidget {
   final RadarData? data;
-  const _RearRadarVisualization({required this.data});
+  const _VehicleRadarVisualization({required this.data});
 
   @override
-  State<_RearRadarVisualization> createState() =>
-      _RearRadarVisualizationState();
+  State<_VehicleRadarVisualization> createState() =>
+      _VehicleRadarVisualizationState();
 }
 
-class _RearRadarVisualizationState extends State<_RearRadarVisualization>
+class _VehicleRadarVisualizationState extends State<_VehicleRadarVisualization>
     with TickerProviderStateMixin {
   late final AnimationController _pulseCtrl;
   late final AnimationController _scanCtrl;
@@ -114,42 +111,34 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
   @override
   void initState() {
     super.initState();
-
     _pulseCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 700),
     );
     _pulseAnim = CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut);
-
     _scanCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1800),
     )..repeat();
-
     _syncAnimations();
   }
 
   @override
-  void didUpdateWidget(_RearRadarVisualization old) {
+  void didUpdateWidget(_VehicleRadarVisualization old) {
     super.didUpdateWidget(old);
     _syncAnimations();
   }
 
   void _syncAnimations() {
-    final distM = widget.data?.nearestDistanceM ?? 0.0;
-    final hasTarget = distM > 0;
-    final isClose = hasTarget && distM < 3.0;
-    final isApproaching = hasTarget && distM >= 3.0 && distM < 6.0;
+    final nearest = widget.data?.nearestApproaching;
+    final distM = nearest?.distanceM.toDouble() ?? 0;
+    final ttc = nearest?.ttcSeconds;
+    final critical = nearest != null &&
+        ((ttc != null && ttc < 2.0) || distM < 15);
 
-    if (isClose) {
-      if (!_pulseCtrl.isAnimating) {
-        _pulseCtrl.repeat(reverse: true);
-      }
+    if (critical) {
+      if (!_pulseCtrl.isAnimating) _pulseCtrl.repeat(reverse: true);
       _scanCtrl.stop();
-    } else if (isApproaching) {
-      _pulseCtrl.stop();
-      _pulseCtrl.value = 0;
-      if (!_scanCtrl.isAnimating) _scanCtrl.repeat();
     } else {
       _pulseCtrl.stop();
       _pulseCtrl.value = 0;
@@ -168,10 +157,12 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
   Widget build(BuildContext context) {
     final data = widget.data;
     final connected = data != null;
-    final maxRange = data?.maxRangeM ?? 3.75;
-    final distM = data?.nearestDistanceM ?? 0.0;
-    final hasTarget = distM > 0;
-    final energy = _peakEnergy(data);
+    final maxRange = data?.maxRangeM ?? 100.0;
+    final nearest = data?.nearestApproaching ?? data?.nearest;
+    final distM = nearest?.distanceM.toDouble() ?? 0.0;
+    final hasTarget = nearest != null;
+    final speed = nearest?.speedKmh ?? 0;
+    final ttc = nearest?.ttcSeconds;
 
     final Color statusColor;
     final String statusLabel;
@@ -181,16 +172,16 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
       statusLabel = 'Waiting for data…';
     } else if (!hasTarget) {
       statusColor = Colors.green;
-      statusLabel = 'Clear';
-    } else if (distM < 3.0) {
+      statusLabel = 'Clear behind';
+    } else if ((ttc != null && ttc < 2.0) || distM < 15) {
       statusColor = Colors.red;
-      statusLabel = 'Too Close';
-    } else if (distM < 6.0) {
+      statusLabel = 'Closing fast';
+    } else if ((ttc != null && ttc < 4.0) || distM < 40) {
       statusColor = Colors.orange;
-      statusLabel = 'Approaching';
+      statusLabel = 'Vehicle approaching';
     } else {
       statusColor = Colors.green;
-      statusLabel = 'Safe Distance';
+      statusLabel = 'Traffic in range';
     }
 
     return Padding(
@@ -198,12 +189,13 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
       child: AnimatedBuilder(
         animation: _pulseAnim,
         builder: (context, child) {
-          final glowAlpha = (connected && hasTarget && distM < 3.0)
+          final glowAlpha = (connected && hasTarget && statusColor == Colors.red)
               ? 0.08 + _pulseAnim.value * 0.18
               : 0.1;
-          final borderAlpha = (connected && hasTarget && distM < 3.0)
-              ? 0.35 + _pulseAnim.value * 0.45
-              : 0.35;
+          final borderAlpha =
+              (connected && hasTarget && statusColor == Colors.red)
+                  ? 0.35 + _pulseAnim.value * 0.45
+                  : 0.35;
 
           return Container(
             decoration: BoxDecoration(
@@ -216,7 +208,7 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
               boxShadow: [
                 BoxShadow(
                   color: statusColor.withValues(alpha: glowAlpha),
-                  blurRadius: (connected && hasTarget && distM < 3.0)
+                  blurRadius: statusColor == Colors.red
                       ? 18 + _pulseAnim.value * 12
                       : 14,
                   offset: const Offset(0, 4),
@@ -244,25 +236,20 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
                         fontWeight: FontWeight.w700,
                       ),
                       overflow: TextOverflow.ellipsis,
-                      maxLines: 1,
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  if (connected)
-                    Flexible(
-                      child: Text(
-                        hasTarget
-                            ? '${distM.toStringAsFixed(1)} m'
-                            : 'No target',
-                        style: TextStyle(
-                          color: Colors.grey.shade700,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                        maxLines: 1,
+                  if (connected && hasTarget) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      '${distM.toStringAsFixed(0)} m'
+                      '${speed > 0 ? ' · $speed km/h' : ''}',
+                      style: TextStyle(
+                        color: Colors.grey.shade700,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
+                  ],
                 ],
               ),
             ),
@@ -271,48 +258,37 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
                 borderRadius: const BorderRadius.vertical(
                   bottom: Radius.circular(14),
                 ),
-                child: TweenAnimationBuilder<double>(
-                  tween: Tween(end: distM),
-                  duration: const Duration(milliseconds: 350),
-                  curve: Curves.easeOutCubic,
-                  builder: (context, animDist, _) {
-                    return LayoutBuilder(
-                      builder: (context, constraints) {
-                        final sceneH = constraints.maxHeight;
-                        return Stack(
-                          fit: StackFit.expand,
-                          clipBehavior: Clip.none,
-                          children: [
-                            AnimatedBuilder(
-                              animation: _scanCtrl,
-                              builder: (context, _) => CustomPaint(
-                                painter: _RearLanePainter(
-                                  maxRangeM: maxRange,
-                                  statusColor: statusColor,
-                                  scanning: connected && !hasTarget,
-                                  scanProgress: _scanCtrl.value,
-                                  distM: hasTarget ? animDist : null,
-                                ),
-                              ),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final sceneH = constraints.maxHeight;
+                    return Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        AnimatedBuilder(
+                          animation: _scanCtrl,
+                          builder: (context, _) => CustomPaint(
+                            painter: _RearLanePainter(
+                              maxRangeM: maxRange,
+                              statusColor: statusColor,
+                              scanning: connected && !hasTarget,
+                              scanProgress: _scanCtrl.value,
+                              targets: data?.targets ?? const [],
                             ),
-                            const _YourCar(),
-                            if (connected && hasTarget)
-                              _ApproachingCar(
-                                distM: animDist,
-                                maxRangeM: maxRange,
-                                color: statusColor,
-                                energy: energy,
-                                pulseAnim: _pulseAnim,
-                                sceneHeight: sceneH,
-                              ),
-                            Positioned(
-                              left: 8,
-                              top: 8,
-                              child: _RangeLegend(maxRangeM: maxRange),
-                            ),
-                          ],
-                        );
-                      },
+                          ),
+                        ),
+                        const _YourCar(),
+                        if (data != null)
+                          ..._buildTargetMarkers(
+                            data.targets,
+                            maxRange,
+                            sceneH,
+                          ),
+                        Positioned(
+                          left: 8,
+                          top: 8,
+                          child: _RangeLegend(maxRangeM: maxRange),
+                        ),
+                      ],
                     );
                   },
                 ),
@@ -324,33 +300,38 @@ class _RearRadarVisualizationState extends State<_RearRadarVisualization>
     );
   }
 
-  int _peakEnergy(RadarData? d) {
-    if (d == null) return 0;
+  List<Widget> _buildTargetMarkers(
+    List<VehicleTarget> targets,
+    double maxRange,
+    double sceneH,
+  ) {
+    final sorted = [...targets]
+      ..sort((a, b) => b.distanceM.compareTo(a.distanceM));
     return [
-      d.movingEnergy,
-      d.staticEnergy,
-      ...d.movingGates,
-      ...d.staticGates,
-    ].reduce((a, b) => a > b ? a : b);
+      for (final t in sorted)
+        _VehicleMarker(
+          target: t,
+          maxRangeM: maxRange,
+          pulseAnim: _pulseAnim,
+          sceneHeight: sceneH,
+        ),
+    ];
   }
 }
 
-// ---------------------------------------------------------------------------
-// Lane painter — road stripes, distance rings, optional sweep line.
-// ---------------------------------------------------------------------------
 class _RearLanePainter extends CustomPainter {
   final double maxRangeM;
   final Color statusColor;
   final bool scanning;
-  final double scanProgress; // 0..1 repeating
-  final double? distM; // non-null when a target is present
+  final double scanProgress;
+  final List<VehicleTarget> targets;
 
   const _RearLanePainter({
     required this.maxRangeM,
     required this.statusColor,
     required this.scanning,
     required this.scanProgress,
-    this.distM,
+    required this.targets,
   });
 
   @override
@@ -361,16 +342,14 @@ class _RearLanePainter extends CustomPainter {
     final trackH = laneBottom - topPad;
     final laneW = size.width;
 
-    // ---- Background --------------------------------------------------------
     final bgPaint = Paint()
-      ..shader = LinearGradient(
+      ..shader = const LinearGradient(
         begin: Alignment.topCenter,
         end: Alignment.bottomCenter,
-        colors: [const Color(0xFF1A2030), const Color(0xFF151B24)],
+        colors: [Color(0xFF1A2030), Color(0xFF151B24)],
       ).createShader(Rect.fromLTWH(0, topPad, laneW, laneBottom - topPad));
     canvas.drawRect(Rect.fromLTRB(0, topPad, laneW, laneBottom), bgPaint);
 
-    // ---- Lane markings (dashed center lines) --------------------------------
     final dashPaint = Paint()
       ..color = Colors.white.withValues(alpha: 0.10)
       ..strokeWidth = 2;
@@ -378,7 +357,7 @@ class _RearLanePainter extends CustomPainter {
     void drawDashedLine(double x) {
       const dashH = 18.0;
       const gapH = 14.0;
-      double y = topPad + 8;
+      var y = topPad + 8;
       while (y < laneBottom - 8) {
         canvas.drawLine(Offset(x, y), Offset(x, y + dashH), dashPaint);
         y += dashH + gapH;
@@ -388,21 +367,20 @@ class _RearLanePainter extends CustomPainter {
     drawDashedLine(laneW * 1 / 3);
     drawDashedLine(laneW * 2 / 3);
 
-    // ---- Distance rings ----------------------------------------------------
-    const ringCount = 4;
-    for (int i = 1; i <= ringCount; i++) {
+    const ringCount = 5;
+    for (var i = 1; i <= ringCount; i++) {
       final fraction = i / ringCount;
-      // fraction=1 → top of lane (max range), fraction=0 → bottom (near you)
       final y = topPad + trackH * (1.0 - fraction);
-      final distLabel = (maxRangeM * fraction).toStringAsFixed(1);
+      final distLabel = (maxRangeM * fraction).toStringAsFixed(0);
 
-      // Ring line
-      final ringPaint = Paint()
-        ..color = Colors.white.withValues(alpha: 0.07)
-        ..strokeWidth = 1;
-      canvas.drawLine(Offset(0, y), Offset(laneW, y), ringPaint);
+      canvas.drawLine(
+        Offset(0, y),
+        Offset(laneW, y),
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.07)
+          ..strokeWidth = 1,
+      );
 
-      // Label
       final tp = TextPainter(
         text: TextSpan(
           text: '${distLabel}m',
@@ -417,21 +395,27 @@ class _RearLanePainter extends CustomPainter {
       tp.paint(canvas, Offset(laneW - tp.width - 6, y - tp.height - 2));
     }
 
-    // ---- Proximity danger gradient (when target present) -------------------
-    if (distM != null && distM! > 0) {
-      final fraction = (distM! / maxRangeM).clamp(0.0, 1.0);
-      // Danger zone from "your car" up to where the target is
+    // Closest approaching danger wash
+    VehicleTarget? closest;
+    for (final t in targets) {
+      if (!t.isApproaching) continue;
+      if (closest == null || t.distanceM < closest.distanceM) closest = t;
+    }
+    if (closest != null) {
+      final fraction = (closest.distanceM / maxRangeM).clamp(0.0, 1.0);
       final targetY = topPad + trackH * (1.0 - fraction);
       final dangerAlpha = ((1.0 - fraction) * 0.28).clamp(0.0, 0.28);
-
+      final color = (closest.ttcSeconds != null && closest.ttcSeconds! < 2.0) ||
+              closest.distanceM < 15
+          ? Colors.red
+          : statusColor;
       final dangerPaint = Paint()
         ..shader = LinearGradient(
           begin: Alignment.bottomCenter,
           end: Alignment.topCenter,
-          stops: const [0.0, 1.0],
           colors: [
-            statusColor.withValues(alpha: dangerAlpha),
-            statusColor.withValues(alpha: 0.0),
+            color.withValues(alpha: dangerAlpha),
+            color.withValues(alpha: 0.0),
           ],
         ).createShader(Rect.fromLTRB(0, targetY, laneW, laneBottom));
       canvas.drawRect(
@@ -440,12 +424,8 @@ class _RearLanePainter extends CustomPainter {
       );
     }
 
-    // ---- Sweep line (only when scanning / no target) -----------------------
     if (scanning) {
-      // Sweeps top-to-bottom then fades out
       final sweepY = topPad + trackH * scanProgress;
-
-      // Glow leading edge
       final glowPaint = Paint()
         ..shader = LinearGradient(
           begin: Alignment.topCenter,
@@ -458,12 +438,13 @@ class _RearLanePainter extends CustomPainter {
           stops: const [0.0, 0.7, 1.0],
         ).createShader(Rect.fromLTWH(0, sweepY - 36, laneW, 36));
       canvas.drawRect(Rect.fromLTWH(0, sweepY - 36, laneW, 36), glowPaint);
-
-      // Hard leading line
-      final linePaint = Paint()
-        ..color = statusColor.withValues(alpha: 0.65)
-        ..strokeWidth = 1.5;
-      canvas.drawLine(Offset(0, sweepY), Offset(laneW, sweepY), linePaint);
+      canvas.drawLine(
+        Offset(0, sweepY),
+        Offset(laneW, sweepY),
+        Paint()
+          ..color = statusColor.withValues(alpha: 0.65)
+          ..strokeWidth = 1.5,
+      );
     }
   }
 
@@ -472,13 +453,10 @@ class _RearLanePainter extends CustomPainter {
       old.scanProgress != scanProgress ||
       old.statusColor != statusColor ||
       old.scanning != scanning ||
-      old.distM != distM ||
-      old.maxRangeM != maxRangeM;
+      old.maxRangeM != maxRangeM ||
+      old.targets != targets;
 }
 
-// ---------------------------------------------------------------------------
-// Your car — fixed footer strip.
-// ---------------------------------------------------------------------------
 class _YourCar extends StatelessWidget {
   const _YourCar();
 
@@ -516,22 +494,15 @@ class _YourCar extends StatelessWidget {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Approaching car — positioned by distance, with pulse glow when close.
-// ---------------------------------------------------------------------------
-class _ApproachingCar extends StatelessWidget {
-  final double distM;
+class _VehicleMarker extends StatelessWidget {
+  final VehicleTarget target;
   final double maxRangeM;
-  final Color color;
-  final int energy;
   final Animation<double> pulseAnim;
   final double sceneHeight;
 
-  const _ApproachingCar({
-    required this.distM,
+  const _VehicleMarker({
+    required this.target,
     required this.maxRangeM,
-    required this.color,
-    required this.energy,
     required this.pulseAnim,
     required this.sceneHeight,
   });
@@ -543,10 +514,20 @@ class _ApproachingCar extends StatelessWidget {
     final topPad = _RadarSceneLayout.topPad;
     if (laneBottom <= topPad || track <= 0) return const SizedBox.shrink();
 
-    final fraction = (distM / maxRangeM).clamp(0.05, 1.0);
+    final fraction = (target.distanceM / maxRangeM).clamp(0.05, 1.0);
     final centerY = topPad + track * (1.0 - fraction);
+    // Map ±20° FOV across the lane width.
+    final angleNorm = (target.angleDeg / 20.0).clamp(-1.0, 1.0);
+    final centerX = 0.5 + angleNorm * 0.35;
 
-    const blockH = _RadarSceneLayout.approachBlockH;
+    final color = !target.isApproaching
+        ? Colors.blue.shade400
+        : ((target.ttcSeconds != null && target.ttcSeconds! < 2.0) ||
+                target.distanceM < 15)
+            ? Colors.red
+            : Colors.orange;
+
+    const blockH = 72.0;
     final top = (centerY - blockH / 2).clamp(
       topPad.toDouble(),
       (laneBottom - blockH).clamp(topPad.toDouble(), double.infinity),
@@ -557,73 +538,61 @@ class _ApproachingCar extends StatelessWidget {
       builder: (context, _) {
         final glowRadius = 10.0 + pulseAnim.value * 16.0;
         final glowAlpha = 0.35 + pulseAnim.value * 0.35;
-
         return Positioned(
           top: top,
           left: 0,
           right: 0,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Distance badge
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: color.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: color.withValues(alpha: 0.5)),
-                ),
-                child: Text(
-                  '${distM.toStringAsFixed(1)} m',
-                  style: TextStyle(
-                    color: color,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 4),
-              // Car icon (rotated 180° = facing toward viewer)
-              Transform.rotate(
-                angle: 3.14159265,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 5,
-                  ),
+          child: Align(
+            alignment: Alignment(centerX * 2 - 1, 0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
-                    color: color,
-                    borderRadius: BorderRadius.circular(10),
-                    boxShadow: [
-                      BoxShadow(
-                        color: color.withValues(alpha: glowAlpha),
-                        blurRadius: glowRadius,
-                        spreadRadius: pulseAnim.value * 2,
-                      ),
-                    ],
+                    color: color.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: color.withValues(alpha: 0.5)),
                   ),
-                  child: const Icon(
-                    Icons.directions_car,
-                    color: Colors.white,
-                    size: 32,
+                  child: Text(
+                    '${target.distanceM} m'
+                    '${target.speedKmh > 0 ? ' · ${target.speedKmh} km/h' : ''}',
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                    ),
                   ),
                 ),
-              ),
-              // Energy bar
-              if (energy > 0) ...[
-                const SizedBox(height: 6),
-                SizedBox(
-                  width: 64,
-                  child: LinearProgressIndicator(
-                    value: (energy / 100.0).clamp(0.0, 1.0),
-                    backgroundColor: color.withValues(alpha: 0.2),
-                    color: color,
-                    minHeight: 4,
-                    borderRadius: BorderRadius.circular(2),
+                const SizedBox(height: 4),
+                Transform.rotate(
+                  angle: math.pi,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: color,
+                      borderRadius: BorderRadius.circular(10),
+                      boxShadow: [
+                        BoxShadow(
+                          color: color.withValues(alpha: glowAlpha),
+                          blurRadius: glowRadius,
+                          spreadRadius: pulseAnim.value * 2,
+                        ),
+                      ],
+                    ),
+                    child: const Icon(
+                      Icons.directions_car,
+                      color: Colors.white,
+                      size: 28,
+                    ),
                   ),
                 ),
               ],
-            ],
+            ),
           ),
         );
       },
@@ -647,14 +616,14 @@ class _RangeLegend extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          _legendRow(Colors.red, '< 3 m'),
+          _legendRow(Colors.red, '< 15 m / TTC < 2 s'),
           const SizedBox(height: 2),
-          _legendRow(Colors.orange, '3–6 m'),
+          _legendRow(Colors.orange, '< 40 m'),
           const SizedBox(height: 2),
-          _legendRow(Colors.green, '> 6 m'),
+          _legendRow(Colors.blue.shade300, 'Receding'),
           const SizedBox(height: 4),
           Text(
-            'max ${maxRangeM.toStringAsFixed(1)} m',
+            'max ${maxRangeM.toStringAsFixed(0)} m · LD2451',
             style: const TextStyle(color: Colors.white70, fontSize: 8),
           ),
         ],
@@ -678,37 +647,15 @@ class _RangeLegend extends StatelessWidget {
   }
 }
 
-// ---- Nearby objects list ---------------------------------------------------
-class _NearbyList extends StatelessWidget {
+class _TargetList extends StatelessWidget {
   final RadarData? data;
-  const _NearbyList({required this.data});
+  const _TargetList({required this.data});
 
   @override
   Widget build(BuildContext context) {
-    final hasTarget = data != null && data!.targetState != TargetState.none;
-    final items = <_ObjectItem>[];
-    if (data != null) {
-      if (data!.movingDistCm > 0) {
-        items.add(
-          _ObjectItem(
-            label: 'Moving Vehicle',
-            distM: data!.movingDistCm / 100.0,
-            energy: data!.movingEnergy,
-            isMoving: true,
-          ),
-        );
-      }
-      if (data!.staticDistCm > 0) {
-        items.add(
-          _ObjectItem(
-            label: 'Stationary Object',
-            distM: data!.staticDistCm / 100.0,
-            energy: data!.staticEnergy,
-            isMoving: false,
-          ),
-        );
-      }
-    }
+    final targets = data?.targets ?? const <VehicleTarget>[];
+    final sorted = [...targets]
+      ..sort((a, b) => a.distanceM.compareTo(b.distanceM));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -716,7 +663,7 @@ class _NearbyList extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 4, 0, 4),
           child: Text(
-            'Detected Objects',
+            'Detected Vehicles',
             style: TextStyle(
               color: Colors.grey.shade800,
               fontSize: 14,
@@ -724,17 +671,18 @@ class _NearbyList extends StatelessWidget {
             ),
           ),
         ),
-        SizedBox(
-          height: 90,
-          child: hasTarget
-              ? Column(
-                  children: items.map((it) => _ObjectRow(item: it)).toList(),
-                )
-              : Center(
+        Expanded(
+          child: sorted.isEmpty
+              ? Center(
                   child: Text(
-                    'No objects detected in range',
+                    'No vehicles in range',
                     style: TextStyle(color: Colors.grey.shade500, fontSize: 13),
                   ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  itemCount: sorted.length,
+                  itemBuilder: (context, i) => _TargetRow(target: sorted[i]),
                 ),
         ),
       ],
@@ -742,28 +690,18 @@ class _NearbyList extends StatelessWidget {
   }
 }
 
-class _ObjectItem {
-  final String label;
-  final double distM;
-  final int energy;
-  final bool isMoving;
-  const _ObjectItem({
-    required this.label,
-    required this.distM,
-    required this.energy,
-    required this.isMoving,
-  });
-}
-
-class _ObjectRow extends StatelessWidget {
-  final _ObjectItem item;
-  const _ObjectRow({required this.item});
+class _TargetRow extends StatelessWidget {
+  final VehicleTarget target;
+  const _TargetRow({required this.target});
 
   @override
   Widget build(BuildContext context) {
-    final color = item.isMoving ? Colors.red.shade600 : Colors.blue.shade600;
+    final color = target.isApproaching
+        ? Colors.red.shade600
+        : Colors.blue.shade600;
+    final ttc = target.ttcSeconds;
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
+      margin: const EdgeInsets.symmetric(vertical: 3),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: Colors.white,
@@ -772,20 +710,26 @@ class _ObjectRow extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Icon(
-            item.isMoving ? Icons.directions_car : Icons.circle,
-            color: color,
-            size: 20,
-          ),
+          Icon(Icons.directions_car, color: color, size: 20),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(
-              item.label,
-              style: TextStyle(color: Colors.grey.shade800, fontSize: 13),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  target.directionLabel,
+                  style: TextStyle(color: Colors.grey.shade800, fontSize: 13),
+                ),
+                Text(
+                  '${target.angleDeg > 0 ? '+' : ''}${target.angleDeg}° · SNR ${target.snr}'
+                  '${ttc != null ? ' · TTC ${ttc.toStringAsFixed(1)}s' : ''}',
+                  style: TextStyle(color: Colors.grey.shade500, fontSize: 11),
+                ),
+              ],
             ),
           ),
           Text(
-            '${item.distM.toStringAsFixed(1)} m',
+            '${target.distanceM} m',
             style: TextStyle(
               color: color,
               fontSize: 13,
@@ -793,14 +737,12 @@ class _ObjectRow extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 10),
-          SizedBox(
-            width: 50,
-            child: LinearProgressIndicator(
-              value: item.energy / 100.0,
-              backgroundColor: color.withValues(alpha: 0.15),
-              color: color,
-              minHeight: 4,
-              borderRadius: BorderRadius.circular(2),
+          Text(
+            '${target.speedKmh} km/h',
+            style: TextStyle(
+              color: Colors.grey.shade700,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
             ),
           ),
         ],
