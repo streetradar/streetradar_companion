@@ -1,92 +1,146 @@
-// StreetRadar data models
+// StreetRadar data models — HLK-LD2451 vehicle radar
 
-enum TargetState { none, moving, stationary, both }
+/// Motion direction relative to the radar module.
+enum TargetDirection { approaching, receding }
 
-class RadarData {
-  /// Number of distance gates reported by the sensor.
-  /// LD2410C = 9,  LD2420 = 16
-  final int gateCount;
+class VehicleTarget {
+  /// Angle in degrees (typically ±15…±20° FOV). Signed: raw − 0x80.
+  final int angleDeg;
 
-  final List<int> movingGates; // per-gate moving energy   (0-100)
-  final List<int>
-  staticGates; // per-gate stationary energy (0-100; zeros for LD2420)
+  /// Distance in metres (0–100).
+  final int distanceM;
 
-  final TargetState targetState;
-  final int movingDistCm;
-  final int movingEnergy;
-  final int staticDistCm;
-  final int staticEnergy;
+  final TargetDirection direction;
 
-  const RadarData({
-    required this.gateCount,
-    required this.movingGates,
-    required this.staticGates,
-    required this.targetState,
-    required this.movingDistCm,
-    required this.movingEnergy,
-    required this.staticDistCm,
-    required this.staticEnergy,
+  /// Speed in km/h (0–120).
+  final int speedKmh;
+
+  /// Signal-to-noise ratio (0–255).
+  final int snr;
+
+  const VehicleTarget({
+    required this.angleDeg,
+    required this.distanceM,
+    required this.direction,
+    required this.speedKmh,
+    required this.snr,
   });
 
-  factory RadarData.fromJson(Map<String, dynamic> json) {
-    final stateVal = (json['state'] as num? ?? 0).toInt().clamp(0, 3);
-    final gn = (json['gn'] as num? ?? 5).toInt();
-    List<int> gateList(String key, int count) {
-      final raw = json[key];
-      if (raw is! List) return List.filled(count, 0);
-      return raw.map((e) => (e as num).toInt()).toList();
-    }
-
-    return RadarData(
-      gateCount: gn,
-      movingGates: gateList('mg', gn),
-      staticGates: gateList('sg', gn),
-      targetState: TargetState.values[stateVal],
-      movingDistCm: (json['md'] as num?)?.toInt() ?? 0,
-      movingEnergy: (json['me'] as num?)?.toInt() ?? 0,
-      staticDistCm: (json['sd'] as num?)?.toInt() ?? 0,
-      staticEnergy: (json['se'] as num?)?.toInt() ?? 0,
+  factory VehicleTarget.fromJson(Map<String, dynamic> json) {
+    final dirVal = (json['dir'] as num?)?.toInt() ?? 0;
+    return VehicleTarget(
+      angleDeg: (json['a'] as num?)?.toInt() ?? 0,
+      distanceM: (json['d'] as num?)?.toInt() ?? 0,
+      direction: dirVal == 0
+          ? TargetDirection.approaching
+          : TargetDirection.receding,
+      speedKmh: (json['v'] as num?)?.toInt() ?? 0,
+      snr: (json['snr'] as num?)?.toInt() ?? 0,
     );
   }
 
-  /// Metres per gate: 0.75 m for LD2410C, 0.70 m for LD2420.
-  double get gateWidthM => gateCount == 16 ? 0.70 : 0.75;
+  bool get isApproaching => direction == TargetDirection.approaching;
 
-  /// Total detection range in metres.
-  double get maxRangeM => gateCount * gateWidthM;
-
-  /// Nearest detected distance in metres (0 = nothing detected).
-  double get nearestDistanceM {
-    if (movingDistCm > 0) return movingDistCm / 100.0;
-    if (staticDistCm > 0) return staticDistCm / 100.0;
-    final gateDist = _distanceFromGates(movingGates);
-    if (gateDist > 0) return gateDist;
-    return _distanceFromGates(staticGates);
+  /// Time-to-collision in seconds for approaching targets; null otherwise.
+  double? get ttcSeconds {
+    if (!isApproaching || speedKmh <= 0 || distanceM <= 0) return null;
+    final speedMps = speedKmh * (1000.0 / 3600.0);
+    return distanceM / speedMps;
   }
 
-  /// True when the sensor reports any energy above the noise floor.
-  bool get hasDetection =>
-      nearestDistanceM > 0 ||
-      movingEnergy > 0 ||
-      staticEnergy > 0 ||
-      movingGates.any((e) => e > 5) ||
-      staticGates.any((e) => e > 5);
+  String get directionLabel =>
+      isApproaching ? 'Approaching' : 'Receding';
+}
 
-  double _distanceFromGates(List<int> gates) {
-    var bestGate = -1;
-    var bestEnergy = 0;
-    for (var g = 0; g < gates.length; g++) {
-      if (gates[g] > bestEnergy) {
-        bestEnergy = gates[g];
-        bestGate = g;
+class RadarData {
+  /// Module alarm flag: at least one approaching target.
+  final bool alarm;
+
+  final List<VehicleTarget> targets;
+
+  /// Sensor identity for UI copy.
+  final String sensorName;
+
+  /// Max detection range used for visualization (metres).
+  final double maxRangeM;
+
+  const RadarData({
+    required this.alarm,
+    required this.targets,
+    this.sensorName = 'HLK-LD2451',
+    this.maxRangeM = 100.0,
+  });
+
+  factory RadarData.empty() => const RadarData(alarm: false, targets: []);
+
+  /// Parse BLE JSON. Supports:
+  /// - `t:"v"` LD2451 vehicle schema (primary)
+  /// - `t:"r"` legacy LD2410 gate schema (best-effort mapping)
+  factory RadarData.fromJson(Map<String, dynamic> json) {
+    final t = json['t']?.toString();
+    if (t == 'v') {
+      final raw = json['tg'];
+      final list = <VehicleTarget>[];
+      if (raw is List) {
+        for (final e in raw) {
+          if (e is Map<String, dynamic>) {
+            list.add(VehicleTarget.fromJson(e));
+          } else if (e is Map) {
+            list.add(VehicleTarget.fromJson(Map<String, dynamic>.from(e)));
+          }
+        }
       }
+      return RadarData(
+        alarm: (json['alarm'] as num?)?.toInt() == 1,
+        targets: list,
+      );
     }
-    if (bestGate < 0 || bestEnergy <= 5) return 0;
-    return (bestGate + 0.5) * gateWidthM;
+
+    // Legacy LD2410C/LD2420 presence frame → synthetic single target.
+    final md = (json['md'] as num?)?.toInt() ?? 0;
+    final me = (json['me'] as num?)?.toInt() ?? 0;
+    final state = (json['state'] as num?)?.toInt() ?? 0;
+    if (md <= 0 || (state != 1 && state != 3)) {
+      return RadarData.empty();
+    }
+    return RadarData(
+      alarm: true,
+      targets: [
+        VehicleTarget(
+          angleDeg: 0,
+          distanceM: (md / 100).round().clamp(1, 100),
+          direction: TargetDirection.approaching,
+          speedKmh: 0,
+          snr: me.clamp(0, 255),
+        ),
+      ],
+      sensorName: 'Legacy presence radar',
+      maxRangeM: 8.0,
+    );
   }
 
-  bool get hasMovingTarget =>
-      targetState == TargetState.moving || targetState == TargetState.both;
+  bool get hasDetection => targets.isNotEmpty;
+
+  bool get hasApproaching =>
+      alarm || targets.any((t) => t.isApproaching);
+
+  VehicleTarget? get nearestApproaching {
+    VehicleTarget? best;
+    for (final t in targets) {
+      if (!t.isApproaching) continue;
+      if (best == null || t.distanceM < best.distanceM) best = t;
+    }
+    return best;
+  }
+
+  VehicleTarget? get nearest {
+    if (targets.isEmpty) return null;
+    return targets.reduce(
+      (a, b) => a.distanceM <= b.distanceM ? a : b,
+    );
+  }
+
+  double get nearestDistanceM => (nearest?.distanceM ?? 0).toDouble();
 }
 
 // ---- Alert event -----------------------------------------------------------
@@ -100,6 +154,8 @@ class AlertEvent {
   final double confidence;
   final bool usesRadarDistance;
   final AlertSeverity severity;
+  final int? speedKmh;
+  final double? ttcSeconds;
 
   const AlertEvent({
     required this.timestamp,
@@ -108,20 +164,32 @@ class AlertEvent {
     required this.confidence,
     required this.usesRadarDistance,
     required this.severity,
+    this.speedKmh,
+    this.ttcSeconds,
   });
 
   String get title {
     switch (severity) {
       case AlertSeverity.critical:
-        return '$objectLabel dangerously close';
+        return '$objectLabel closing fast';
       case AlertSeverity.warning:
-        return '$objectLabel nearby';
+        return '$objectLabel approaching';
       case AlertSeverity.info:
         return '$objectLabel detected';
     }
   }
 
-  String get subtitle =>
-      '${distanceM.toStringAsFixed(1)} m away, ${(confidence * 100).toStringAsFixed(0)}% confidence'
-      '${usesRadarDistance ? ", radar-backed" : ", vision-estimated"}';
+  String get subtitle {
+    final parts = <String>[
+      '${distanceM.toStringAsFixed(0)} m',
+    ];
+    if (speedKmh != null && speedKmh! > 0) {
+      parts.add('$speedKmh km/h');
+    }
+    if (ttcSeconds != null) {
+      parts.add('TTC ${ttcSeconds!.toStringAsFixed(1)} s');
+    }
+    parts.add('${(confidence * 100).toStringAsFixed(0)}% SNR');
+    return parts.join(' · ');
+  }
 }

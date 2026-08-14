@@ -1,0 +1,16 @@
+[package]
+name = "ld2451"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "no_std HLK-LD2451 vehicle radar UART protocol parser"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+std = []
+
+[dependencies]
+heapless = "0.8"
+
+[dev-dependencies]

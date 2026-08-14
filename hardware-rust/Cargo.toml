@@ -1,0 +1,36 @@
+[package]
+name = "streetradar-ld2451"
+version = "0.1.0"
+authors = ["Austin <prodbyskynse@gmail.com>"]
+edition = "2021"
+resolver = "2"
+rust-version = "1.82"
+description = "StreetRadar ESP32-WROOM firmware — HLK-LD2451 vehicle radar over BLE"
+
+[[bin]]
+name = "streetradar-ld2451"
+harness = false
+
+[profile.release]
+opt-level = "s"
+
+[profile.dev]
+debug = true
+opt-level = "z"
+
+[dependencies]
+ld2451 = { path = "ld2451" }
+log = "0.4"
+anyhow = "1"
+heapless = "0.8"
+enumset = "1"
+esp-idf-svc = { version = "0.52.1", features = [
+    "critical-section",
+    "embassy-time-driver",
+    "embassy-sync",
+    "experimental",
+] }
+embassy-time = { version = "0.5", features = ["generic-queue-8"] }
+
+[build-dependencies]
+embuild = "0.33"

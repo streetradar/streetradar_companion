@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Streetradar</string>
+	<string>StreetRadar</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>streetradar</string>
+	<string>StreetRadar</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -33,6 +33,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>StreetRadar uses Bluetooth to connect to the StreetRadar radar board for proximity alerts.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>StreetRadar uses Bluetooth to communicate with the StreetRadar radar board.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>StreetRadar uses camera access for on-device vision features.</string>
 	<key>NSLocalNetworkUsageDescription</key>

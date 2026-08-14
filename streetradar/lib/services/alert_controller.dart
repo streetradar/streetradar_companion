@@ -22,35 +22,43 @@ class AlertController extends ChangeNotifier {
     if (_disposed || _device == null) return;
     final data = _device!.latestData;
     if (data == null) return;
-
     _checkAlerts(data);
   }
 
   void _checkAlerts(RadarData data) {
     final now = DateTime.now();
+    final target = data.nearestApproaching;
+    if (target == null) return;
 
-    // Only alert on moving targets (approaching vehicles)
-    if (data.targetState != TargetState.moving &&
-        data.targetState != TargetState.both) {
-      return;
-    }
+    final distM = target.distanceM.toDouble();
+    final speed = target.speedKmh;
+    final ttc = target.ttcSeconds;
 
-    if (data.movingDistCm <= 0) return;
-
-    final distM = data.movingDistCm / 100.0;
-
+    // Highway-oriented severity: prefer TTC, fall back to distance bands.
     final AlertSeverity severity;
-    if (distM < 2.0) {
-      severity = AlertSeverity.critical;
-    } else if (distM < 4.0) {
-      severity = AlertSeverity.warning;
-    } else if (distM < 7.0) {
-      severity = AlertSeverity.info;
+    if (ttc != null) {
+      if (ttc < 2.0 || distM < 15) {
+        severity = AlertSeverity.critical;
+      } else if (ttc < 4.0 || distM < 40) {
+        severity = AlertSeverity.warning;
+      } else if (ttc < 8.0 || distM < 80) {
+        severity = AlertSeverity.info;
+      } else {
+        return;
+      }
     } else {
-      return; // Far enough, no alert
+      // Slow / unknown speed — distance-only (still vehicle-scale metres).
+      if (distM < 15) {
+        severity = AlertSeverity.critical;
+      } else if (distM < 40) {
+        severity = AlertSeverity.warning;
+      } else if (distM < 80) {
+        severity = AlertSeverity.info;
+      } else {
+        return;
+      }
     }
 
-    // Cooldown: avoid spamming alerts
     final cooldown = severity == AlertSeverity.critical
         ? const Duration(seconds: 2)
         : const Duration(seconds: 5);
@@ -59,15 +67,18 @@ class AlertController extends ChangeNotifier {
     }
 
     _lastAlertAt = now;
+    final confidence = (target.snr / 255.0).clamp(0.0, 1.0);
     _alerts.insert(
       0,
       AlertEvent(
         timestamp: now,
-        objectLabel: 'Vehicle',
+        objectLabel: speed > 0 ? 'Vehicle ($speed km/h)' : 'Vehicle',
         distanceM: distM,
-        confidence: data.movingEnergy / 100.0,
+        confidence: confidence,
         usesRadarDistance: true,
         severity: severity,
+        speedKmh: speed > 0 ? speed : null,
+        ttcSeconds: ttc,
       ),
     );
     if (_alerts.length > 200) {

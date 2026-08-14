@@ -1,0 +1,10 @@
+# ESP32-WROOM — local espflash config
+[connection]
+serial = "/dev/ttyUSB0"
+
+baudrate = 460800
+
+[flash]
+size = "2mb"
+mode = "dio"
+frequency = "40MHz"
