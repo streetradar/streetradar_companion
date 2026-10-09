@@ -118,6 +118,12 @@ static void test_json(void)
         };
     }
     assert(ld2451_format_json(&snapshot, json, sizeof(json)) == -1);
+    /* Arduino's 512-byte value holds all eight worst-case targets. */
+    char full_json[512];
+    length = ld2451_format_json(&snapshot, full_json, sizeof(full_json));
+    assert(length > 0 && length <= 512 - 3);
+    assert(strstr(full_json, "\"n\":8") != NULL);
+    assert(full_json[length - 2] == ']' && full_json[length - 1] == '}');
 }
 
 static void test_commands(void)
