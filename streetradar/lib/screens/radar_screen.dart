@@ -20,6 +20,7 @@ class RadarScreen extends StatelessWidget {
         child: Column(
           children: [
             _Header(svc: svc),
+            _DebugControls(svc: svc),
             Expanded(child: _VehicleRadarVisualization(data: data)),
             SizedBox(height: 140, child: _TargetList(data: data)),
             const SizedBox(height: 12),
@@ -86,6 +87,103 @@ class _Header extends StatelessWidget {
   }
 }
 
+/// Smooth/Raw A/B toggle and raw-frame recording, for road testing.
+class _DebugControls extends StatelessWidget {
+  final Esp32Service svc;
+  const _DebugControls({required this.svc});
+
+  @override
+  Widget build(BuildContext context) {
+    final recording = svc.isRecording;
+    final error = svc.recordingError;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
+      child: Row(
+        children: [
+          _Chip(
+            icon: svc.smoothingEnabled ? Icons.blur_on : Icons.grain,
+            label: svc.smoothingEnabled ? 'Smoothed' : 'Raw',
+            color: svc.smoothingEnabled ? Colors.indigo : Colors.grey.shade700,
+            onTap: () => svc.smoothingEnabled = !svc.smoothingEnabled,
+          ),
+          const SizedBox(width: 8),
+          _Chip(
+            icon: recording
+                ? Icons.stop_circle_outlined
+                : Icons.fiber_manual_record,
+            label: recording ? 'Rec · ${svc.recordedFrames}' : 'Record',
+            color: recording ? Colors.red : Colors.grey.shade700,
+            onTap: () => svc.setRecording(!recording),
+          ),
+          if (error != null) ...[
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                error,
+                style: TextStyle(color: Colors.red.shade700, fontSize: 10),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _Chip extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+  const _Chip({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: color.withValues(alpha: 0.4)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: color),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                color: color,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// UI severity, matching the original screen semantics: distance bands apply
+/// to the nearest target regardless of direction; only critical/warning are
+/// coloured (everything else is green).
+AlertSeverity? _uiSeverity(VehicleTarget? t, AlertSeverity? previous) {
+  if (t == null) return null;
+  final s = classifySeverity(t, previous: previous, requireApproaching: false);
+  return s == AlertSeverity.info ? null : s;
+}
+
 class _RadarSceneLayout {
   static const double topPad = 28;
   static const double footerH = 48;
@@ -129,12 +227,38 @@ class _VehicleRadarVisualizationState extends State<_VehicleRadarVisualization>
     _syncAnimations();
   }
 
+  /// Header/status severity, held across frames for hysteresis.
+  AlertSeverity? _statusSeverity;
+
+  /// Per-track marker severity (tracked targets only), for hysteresis.
+  Map<int, AlertSeverity?> _trackSeverity = {};
+
+  /// Severity of each target in the current frame (identity-keyed).
+  final Map<VehicleTarget, AlertSeverity?> _frameSeverity = Map.identity();
+
+  void _syncSeverity() {
+    final data = widget.data;
+    final nearest = data?.nearestApproaching ?? data?.nearest;
+    _statusSeverity = _uiSeverity(nearest, _statusSeverity);
+
+    _frameSeverity.clear();
+    final nextTrack = <int, AlertSeverity?>{};
+    for (final t in data?.targets ?? const <VehicleTarget>[]) {
+      final id = t.trackId;
+      final sev = _uiSeverity(t, id == null ? null : _trackSeverity[id]);
+      _frameSeverity[t] = sev;
+      if (id != null) nextTrack[id] = sev;
+    }
+    _trackSeverity = nextTrack;
+  }
+
+  AlertSeverity? _severityOf(VehicleTarget t) => _frameSeverity[t];
+
   void _syncAnimations() {
-    final nearest = widget.data?.nearestApproaching;
-    final distM = nearest?.distanceM.toDouble() ?? 0;
-    final ttc = nearest?.ttcSeconds;
-    final critical = nearest != null &&
-        ((ttc != null && ttc < 2.0) || distM < 15);
+    _syncSeverity();
+    final critical =
+        widget.data?.nearestApproaching != null &&
+        _statusSeverity == AlertSeverity.critical;
 
     if (critical) {
       if (!_pulseCtrl.isAnimating) _pulseCtrl.repeat(reverse: true);
@@ -159,10 +283,9 @@ class _VehicleRadarVisualizationState extends State<_VehicleRadarVisualization>
     final connected = data != null;
     final maxRange = data?.maxRangeM ?? 100.0;
     final nearest = data?.nearestApproaching ?? data?.nearest;
-    final distM = nearest?.distanceM.toDouble() ?? 0.0;
+    final distM = nearest?.distance ?? 0.0;
     final hasTarget = nearest != null;
     final speed = nearest?.speedKmh ?? 0;
-    final ttc = nearest?.ttcSeconds;
 
     final Color statusColor;
     final String statusLabel;
@@ -173,10 +296,10 @@ class _VehicleRadarVisualizationState extends State<_VehicleRadarVisualization>
     } else if (!hasTarget) {
       statusColor = Colors.green;
       statusLabel = 'Clear behind';
-    } else if ((ttc != null && ttc < 2.0) || distM < 15) {
+    } else if (_statusSeverity == AlertSeverity.critical) {
       statusColor = Colors.red;
       statusLabel = 'Closing fast';
-    } else if ((ttc != null && ttc < 4.0) || distM < 40) {
+    } else if (_statusSeverity == AlertSeverity.warning) {
       statusColor = Colors.orange;
       statusLabel = 'Vehicle approaching';
     } else {
@@ -189,13 +312,14 @@ class _VehicleRadarVisualizationState extends State<_VehicleRadarVisualization>
       child: AnimatedBuilder(
         animation: _pulseAnim,
         builder: (context, child) {
-          final glowAlpha = (connected && hasTarget && statusColor == Colors.red)
+          final glowAlpha =
+              (connected && hasTarget && statusColor == Colors.red)
               ? 0.08 + _pulseAnim.value * 0.18
               : 0.1;
           final borderAlpha =
               (connected && hasTarget && statusColor == Colors.red)
-                  ? 0.35 + _pulseAnim.value * 0.45
-                  : 0.35;
+              ? 0.35 + _pulseAnim.value * 0.45
+              : 0.35;
 
           return Container(
             decoration: BoxDecoration(
@@ -273,6 +397,7 @@ class _VehicleRadarVisualizationState extends State<_VehicleRadarVisualization>
                               scanning: connected && !hasTarget,
                               scanProgress: _scanCtrl.value,
                               targets: data?.targets ?? const [],
+                              severityOf: _severityOf,
                             ),
                           ),
                         ),
@@ -306,11 +431,13 @@ class _VehicleRadarVisualizationState extends State<_VehicleRadarVisualization>
     double sceneH,
   ) {
     final sorted = [...targets]
-      ..sort((a, b) => b.distanceM.compareTo(a.distanceM));
+      ..sort((a, b) => b.distance.compareTo(a.distance));
     return [
       for (final t in sorted)
         _VehicleMarker(
+          key: t.trackId != null ? ValueKey('track-${t.trackId}') : null,
           target: t,
+          severity: _severityOf(t),
           maxRangeM: maxRange,
           pulseAnim: _pulseAnim,
           sceneHeight: sceneH,
@@ -325,6 +452,7 @@ class _RearLanePainter extends CustomPainter {
   final bool scanning;
   final double scanProgress;
   final List<VehicleTarget> targets;
+  final AlertSeverity? Function(VehicleTarget) severityOf;
 
   const _RearLanePainter({
     required this.maxRangeM,
@@ -332,6 +460,7 @@ class _RearLanePainter extends CustomPainter {
     required this.scanning,
     required this.scanProgress,
     required this.targets,
+    required this.severityOf,
   });
 
   @override
@@ -399,14 +528,13 @@ class _RearLanePainter extends CustomPainter {
     VehicleTarget? closest;
     for (final t in targets) {
       if (!t.isApproaching) continue;
-      if (closest == null || t.distanceM < closest.distanceM) closest = t;
+      if (closest == null || t.distance < closest.distance) closest = t;
     }
     if (closest != null) {
-      final fraction = (closest.distanceM / maxRangeM).clamp(0.0, 1.0);
+      final fraction = (closest.distance / maxRangeM).clamp(0.0, 1.0);
       final targetY = topPad + trackH * (1.0 - fraction);
       final dangerAlpha = ((1.0 - fraction) * 0.28).clamp(0.0, 0.28);
-      final color = (closest.ttcSeconds != null && closest.ttcSeconds! < 2.0) ||
-              closest.distanceM < 15
+      final color = severityOf(closest) == AlertSeverity.critical
           ? Colors.red
           : statusColor;
       final dangerPaint = Paint()
@@ -496,12 +624,18 @@ class _YourCar extends StatelessWidget {
 
 class _VehicleMarker extends StatelessWidget {
   final VehicleTarget target;
+  final AlertSeverity? severity;
   final double maxRangeM;
   final Animation<double> pulseAnim;
   final double sceneHeight;
 
+  /// Tracked markers glide between updates; raw markers jump (as before).
+  static const _glide = Duration(milliseconds: 180);
+
   const _VehicleMarker({
+    super.key,
     required this.target,
+    required this.severity,
     required this.maxRangeM,
     required this.pulseAnim,
     required this.sceneHeight,
@@ -514,18 +648,17 @@ class _VehicleMarker extends StatelessWidget {
     final topPad = _RadarSceneLayout.topPad;
     if (laneBottom <= topPad || track <= 0) return const SizedBox.shrink();
 
-    final fraction = (target.distanceM / maxRangeM).clamp(0.05, 1.0);
+    final fraction = (target.distance / maxRangeM).clamp(0.05, 1.0);
     final centerY = topPad + track * (1.0 - fraction);
     // Map ±20° FOV across the lane width.
-    final angleNorm = (target.angleDeg / 20.0).clamp(-1.0, 1.0);
+    final angleNorm = (target.angle / 20.0).clamp(-1.0, 1.0);
     final centerX = 0.5 + angleNorm * 0.35;
 
     final color = !target.isApproaching
         ? Colors.blue.shade400
-        : ((target.ttcSeconds != null && target.ttcSeconds! < 2.0) ||
-                target.distanceM < 15)
-            ? Colors.red
-            : Colors.orange;
+        : severity == AlertSeverity.critical
+        ? Colors.red
+        : Colors.orange;
 
     const blockH = 72.0;
     final top = (centerY - blockH / 2).clamp(
@@ -533,30 +666,37 @@ class _VehicleMarker extends StatelessWidget {
       (laneBottom - blockH).clamp(topPad.toDouble(), double.infinity),
     );
 
-    return AnimatedBuilder(
-      animation: pulseAnim,
-      builder: (context, _) {
-        final glowRadius = 10.0 + pulseAnim.value * 16.0;
-        final glowAlpha = 0.35 + pulseAnim.value * 0.35;
-        return Positioned(
-          top: top,
-          left: 0,
-          right: 0,
-          child: Align(
-            alignment: Alignment(centerX * 2 - 1, 0),
-            child: Column(
+    final glide = target.trackId != null ? _glide : Duration.zero;
+    return AnimatedPositioned(
+      duration: glide,
+      curve: Curves.linear,
+      top: top,
+      left: 0,
+      right: 0,
+      child: AnimatedAlign(
+        duration: glide,
+        curve: Curves.linear,
+        alignment: Alignment(centerX * 2 - 1, 0),
+        child: AnimatedBuilder(
+          animation: pulseAnim,
+          builder: (context, _) {
+            final glowRadius = 10.0 + pulseAnim.value * 16.0;
+            final glowAlpha = 0.35 + pulseAnim.value * 0.35;
+            return Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
                   decoration: BoxDecoration(
                     color: color.withValues(alpha: 0.15),
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: color.withValues(alpha: 0.5)),
                   ),
                   child: Text(
-                    '${target.distanceM} m'
+                    '${target.distance.toStringAsFixed(0)} m'
                     '${target.speedKmh > 0 ? ' · ${target.speedKmh} km/h' : ''}',
                     style: TextStyle(
                       color: color,
@@ -592,10 +732,10 @@ class _VehicleMarker extends StatelessWidget {
                   ),
                 ),
               ],
-            ),
-          ),
-        );
-      },
+            );
+          },
+        ),
+      ),
     );
   }
 }
@@ -655,7 +795,7 @@ class _TargetList extends StatelessWidget {
   Widget build(BuildContext context) {
     final targets = data?.targets ?? const <VehicleTarget>[];
     final sorted = [...targets]
-      ..sort((a, b) => a.distanceM.compareTo(b.distanceM));
+      ..sort((a, b) => a.distance.compareTo(b.distance));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -729,7 +869,7 @@ class _TargetRow extends StatelessWidget {
             ),
           ),
           Text(
-            '${target.distanceM} m',
+            '${target.distance.toStringAsFixed(0)} m',
             style: TextStyle(
               color: color,
               fontSize: 13,

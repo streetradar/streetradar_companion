@@ -7,6 +7,8 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../models/radar_data.dart';
+import 'radar_logger.dart';
+import 'target_tracker.dart';
 
 enum DeviceConnectionState { disconnected, scanning, connecting, connected }
 
@@ -22,8 +24,13 @@ class Esp32Service extends ChangeNotifier {
   static const ld2451NamePrefix = 'HLK-LD2451';
 
   DeviceConnectionState _connState = DeviceConnectionState.disconnected;
-  RadarData? _latestData;
+  RadarData? _rawData;
+  RadarData? _smoothedData;
   String? _errorMessage;
+
+  final TargetTracker _tracker = TargetTracker();
+  final RadarLogger _logger = RadarLogger();
+  bool _smoothingEnabled = true;
 
   BluetoothDevice? _device;
   bool _teardownInProgress = false;
@@ -40,7 +47,34 @@ class Esp32Service extends ChangeNotifier {
   final Map<String, String> _deviceLabels = {};
 
   DeviceConnectionState get connState => _connState;
-  RadarData? get latestData => _latestData;
+
+  /// Data for the UI/alerts: tracked + smoothed, or raw when smoothing is off.
+  RadarData? get latestData => _smoothingEnabled ? _smoothedData : _rawData;
+
+  /// Exactly what the ESP32 sent in the last packet (no filtering).
+  RadarData? get rawData => _rawData;
+
+  bool get smoothingEnabled => _smoothingEnabled;
+  set smoothingEnabled(bool value) {
+    if (value == _smoothingEnabled) return;
+    _smoothingEnabled = value;
+    notifyListeners();
+  }
+
+  bool get isRecording => _logger.isRecording;
+  String? get recordingPath => _logger.path;
+  int get recordedFrames => _logger.lineCount;
+  String? get recordingError => _logger.lastError;
+
+  Future<void> setRecording(bool on) async {
+    if (on) {
+      await _logger.start();
+    } else {
+      await _logger.stop();
+    }
+    notifyListeners();
+  }
+
   String? get errorMessage => _errorMessage;
   bool get isConnected => _connState == DeviceConnectionState.connected;
   List<BluetoothDevice> get scannedDevices =>
@@ -274,14 +308,12 @@ class Esp32Service extends ChangeNotifier {
       if (_connState != DeviceConnectionState.connecting) return;
 
       // discoverServices() can hang forever on BlueZ without a timeout.
-      final services = await dev
-          .discoverServices()
-          .timeout(
-            const Duration(seconds: 15),
-            onTimeout: () => throw TimeoutException(
-              'GATT discovery timed out — is this "$deviceName"?',
-            ),
-          );
+      final services = await dev.discoverServices().timeout(
+        const Duration(seconds: 15),
+        onTimeout: () => throw TimeoutException(
+          'GATT discovery timed out — is this "$deviceName"?',
+        ),
+      );
       if (kDebugMode) {
         for (final svc in services) {
           debugPrint('BLE service ${svc.uuid}');
@@ -317,9 +349,9 @@ class Esp32Service extends ChangeNotifier {
           );
 
       try {
-        final initial = await radarChar
-            .read()
-            .timeout(const Duration(seconds: 5));
+        final initial = await radarChar.read().timeout(
+          const Duration(seconds: 5),
+        );
         if (initial.isNotEmpty) _onRadarData(initial);
       } catch (e) {
         if (kDebugMode) debugPrint('Initial radar read failed: $e');
@@ -367,6 +399,7 @@ class Esp32Service extends ChangeNotifier {
 
   void _cleanupConnection() {
     _jsonBuffer.clear();
+    _tracker.reset();
     _notifySub?.cancel();
     _notifySub = null;
     _connSub?.cancel();
@@ -411,7 +444,11 @@ class Esp32Service extends ChangeNotifier {
       final Map<String, dynamic> json = jsonDecode(raw) as Map<String, dynamic>;
       // "v" = LD2451 vehicle radar; "r" = legacy presence radar.
       if (json['t'] == 'v' || json['t'] == 'r') {
-        _latestData = RadarData.fromJson(json);
+        final now = DateTime.now();
+        _logger.log(json, now);
+        _rawData = RadarData.fromJson(json);
+        // Always run the tracker so toggling smoothing on has warm state.
+        _smoothedData = _tracker.update(_rawData!, now);
         notifyListeners();
       }
     } catch (e) {
@@ -446,6 +483,7 @@ class Esp32Service extends ChangeNotifier {
   @override
   void dispose() {
     _cleanupConnection();
+    _logger.stop(); // flush any open recording; fire-and-forget
     _scannedDevices.clear();
     _deviceLabels.clear();
     super.dispose();

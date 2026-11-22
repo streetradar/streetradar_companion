@@ -10,6 +10,7 @@ class AlertController extends ChangeNotifier {
   Esp32Service? _device;
   bool _disposed = false;
   DateTime? _lastAlertAt;
+  AlertSeverity? _lastSeverity;
 
   void attachDevice(Esp32Service device) {
     if (identical(_device, device)) return;
@@ -28,36 +29,19 @@ class AlertController extends ChangeNotifier {
   void _checkAlerts(RadarData data) {
     final now = DateTime.now();
     final target = data.nearestApproaching;
-    if (target == null) return;
+    if (target == null) {
+      _lastSeverity = null;
+      return;
+    }
 
-    final distM = target.distanceM.toDouble();
+    final distM = target.distance;
     final speed = target.speedKmh;
     final ttc = target.ttcSeconds;
 
-    // Highway-oriented severity: prefer TTC, fall back to distance bands.
-    final AlertSeverity severity;
-    if (ttc != null) {
-      if (ttc < 2.0 || distM < 15) {
-        severity = AlertSeverity.critical;
-      } else if (ttc < 4.0 || distM < 40) {
-        severity = AlertSeverity.warning;
-      } else if (ttc < 8.0 || distM < 80) {
-        severity = AlertSeverity.info;
-      } else {
-        return;
-      }
-    } else {
-      // Slow / unknown speed — distance-only (still vehicle-scale metres).
-      if (distM < 15) {
-        severity = AlertSeverity.critical;
-      } else if (distM < 40) {
-        severity = AlertSeverity.warning;
-      } else if (distM < 80) {
-        severity = AlertSeverity.info;
-      } else {
-        return;
-      }
-    }
+    // Highway-oriented severity (TTC first, distance bands), with hysteresis.
+    final severity = classifySeverity(target, previous: _lastSeverity);
+    _lastSeverity = severity;
+    if (severity == null) return;
 
     final cooldown = severity == AlertSeverity.critical
         ? const Duration(seconds: 2)

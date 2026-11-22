@@ -18,13 +18,29 @@ class VehicleTarget {
   /// Signal-to-noise ratio (0–255).
   final int snr;
 
+  /// Stable identity assigned by [TargetTracker]; null for raw frames.
+  final int? trackId;
+
+  /// Smoothed sub-metre distance / angle from the tracker; null for raw frames.
+  final double? smoothedDistanceM;
+  final double? smoothedAngleDeg;
+
   const VehicleTarget({
     required this.angleDeg,
     required this.distanceM,
     required this.direction,
     required this.speedKmh,
     required this.snr,
+    this.trackId,
+    this.smoothedDistanceM,
+    this.smoothedAngleDeg,
   });
+
+  /// Best available distance (smoothed if tracked, else raw integer metres).
+  double get distance => smoothedDistanceM ?? distanceM.toDouble();
+
+  /// Best available angle (smoothed if tracked, else raw degrees).
+  double get angle => smoothedAngleDeg ?? angleDeg.toDouble();
 
   factory VehicleTarget.fromJson(Map<String, dynamic> json) {
     final dirVal = (json['dir'] as num?)?.toInt() ?? 0;
@@ -43,13 +59,12 @@ class VehicleTarget {
 
   /// Time-to-collision in seconds for approaching targets; null otherwise.
   double? get ttcSeconds {
-    if (!isApproaching || speedKmh <= 0 || distanceM <= 0) return null;
+    if (!isApproaching || speedKmh <= 0 || distance <= 0) return null;
     final speedMps = speedKmh * (1000.0 / 3600.0);
-    return distanceM / speedMps;
+    return distance / speedMps;
   }
 
-  String get directionLabel =>
-      isApproaching ? 'Approaching' : 'Receding';
+  String get directionLabel => isApproaching ? 'Approaching' : 'Receding';
 }
 
 class RadarData {
@@ -121,31 +136,70 @@ class RadarData {
 
   bool get hasDetection => targets.isNotEmpty;
 
-  bool get hasApproaching =>
-      alarm || targets.any((t) => t.isApproaching);
+  bool get hasApproaching => alarm || targets.any((t) => t.isApproaching);
 
   VehicleTarget? get nearestApproaching {
     VehicleTarget? best;
     for (final t in targets) {
       if (!t.isApproaching) continue;
-      if (best == null || t.distanceM < best.distanceM) best = t;
+      if (best == null || t.distance < best.distance) best = t;
     }
     return best;
   }
 
   VehicleTarget? get nearest {
     if (targets.isEmpty) return null;
-    return targets.reduce(
-      (a, b) => a.distanceM <= b.distanceM ? a : b,
-    );
+    return targets.reduce((a, b) => a.distance <= b.distance ? a : b);
   }
 
-  double get nearestDistanceM => (nearest?.distanceM ?? 0).toDouble();
+  double get nearestDistanceM => nearest?.distance ?? 0;
+}
+
+// ---- Severity --------------------------------------------------------------
+
+enum AlertSeverity { info, warning, critical }
+
+/// Severity of an approaching target, with hysteresis.
+///
+/// Entry thresholds are unchanged from the original UI (critical: <15 m or
+/// TTC <2 s; warning: <40 m or TTC <4 s; info: <80 m or TTC <8 s). Once a
+/// level is reached ([previous]), it is held until the target is clearly
+/// past a slightly wider exit threshold, so values hovering on a boundary
+/// don't flicker between colours. Returns null when below info / receding.
+///
+/// With [requireApproaching] false, distance bands also apply to receding
+/// targets (TTC is null for them), matching the radar screen's colours.
+AlertSeverity? classifySeverity(
+  VehicleTarget? target, {
+  AlertSeverity? previous,
+  bool requireApproaching = true,
+}) {
+  if (target == null) return null;
+  if (requireApproaching && !target.isApproaching) return null;
+  final d = target.distance;
+  final ttc = target.ttcSeconds;
+
+  bool within(double distM, double ttcS) =>
+      d < distM || (ttc != null && ttc < ttcS);
+
+  final prevRank = previous?.index ?? -1;
+
+  if (within(15, 2.0) ||
+      (prevRank >= AlertSeverity.critical.index && within(18, 2.5))) {
+    return AlertSeverity.critical;
+  }
+  if (within(40, 4.0) ||
+      (prevRank >= AlertSeverity.warning.index && within(45, 4.5))) {
+    return AlertSeverity.warning;
+  }
+  if (within(80, 8.0) ||
+      (prevRank >= AlertSeverity.info.index && within(85, 8.5))) {
+    return AlertSeverity.info;
+  }
+  return null;
 }
 
 // ---- Alert event -----------------------------------------------------------
-
-enum AlertSeverity { info, warning, critical }
 
 class AlertEvent {
   final DateTime timestamp;
@@ -180,9 +234,7 @@ class AlertEvent {
   }
 
   String get subtitle {
-    final parts = <String>[
-      '${distanceM.toStringAsFixed(0)} m',
-    ];
+    final parts = <String>['${distanceM.toStringAsFixed(0)} m'];
     if (speedKmh != null && speedKmh! > 0) {
       parts.add('$speedKmh km/h');
     }
